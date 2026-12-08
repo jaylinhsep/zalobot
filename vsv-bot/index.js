@@ -148,7 +148,7 @@ function formatRow(row) {
 
 async function fetchRowsByDate(chuhang, targetYmd) {
   const url = `https://track.jaywoodstore.workers.dev/?chuhang=${encodeURIComponent(chuhang)}&refresh=1`;
-  const res = await fetch(url, { cache: 'no-store' });
+  const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(20000) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = await res.json();
   if (!data.ok) throw new Error(data.error || 'API error');
@@ -259,6 +259,7 @@ async function runForCustomers(targetKey = null, forcedTargetYmd = null) {
                 await fetch(`${PUSH_URL}/recall`, {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
+                  signal: AbortSignal.timeout(15000),
                   body: JSON.stringify({
                     zaloId: c.zaloId,
                     type: 1,
@@ -275,6 +276,7 @@ async function runForCustomers(targetKey = null, forcedTargetYmd = null) {
           const r = await fetch(`${PUSH_URL}/send`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            signal: AbortSignal.timeout(20000),
             body: JSON.stringify({ zaloId: c.zaloId, type: 1, text })
           });
           const j = await r.json();
@@ -345,8 +347,18 @@ async function runForCustomers(targetKey = null, forcedTargetYmd = null) {
   }
 }
 
+process.on('unhandledRejection', (err) => console.error('[vsv-bot] UnhandledRejection:', err));
+
 const bot = new Telegraf(BOT_TOKEN);
 bot.catch((err) => console.error('[vsv-bot] Telegraf error:', err));
+
+// Cho phep go lenh bang chu HOA (/MENU, /PREVIEW, /RUN...)
+bot.use((ctx, next) => {
+  if (ctx.message && typeof ctx.message.text === 'string' && ctx.message.text.startsWith('/')) {
+    ctx.message.text = ctx.message.text.replace(/^\/([A-Za-z0-9_]+)/, (_, cmd) => `/${cmd.toLowerCase()}`);
+  }
+  return next();
+});
 
 bot.use((ctx, next) => {
   const uid = String(ctx.from?.id || '');
@@ -651,53 +663,71 @@ function notifyAdmins(msg) {
 }
 
 setInterval(async () => {
-  const cfg = loadConfig();
-  const { todayYmd, tomorrowYmd, hm } = getVnNowParts();
-  const now = Date.now();
+  try {
+    const cfg = loadConfig();
+    const { todayYmd, tomorrowYmd, hm } = getVnNowParts();
+    const now = Date.now();
 
-  if (hm === cfg.schedule && cfg.lastRunDate !== todayYmd) {
-    cfg.lastRunDate = todayYmd;
-    cfg.activeTargetDate = tomorrowYmd;
-    cfg.nextCheckAt = 0;
-    saveConfig(cfg);
+    if (hm === cfg.schedule && cfg.lastRunDate !== todayYmd) {
+      console.log(`[vsv-bot] Running daily schedule ${cfg.schedule} for ${tomorrowYmd}`);
+      cfg.lastRunDate = todayYmd;
+      cfg.activeTargetDate = tomorrowYmd;
+      cfg.nextCheckAt = 0;
+      saveConfig(cfg);
 
-    const res = await runForCustomers(null, tomorrowYmd);
-    const freshCfg = loadConfig();
-    if (res.pendingTotal > 0) {
-      freshCfg.nextCheckAt = Date.now() + RETRY_INTERVAL_MS;
-      saveConfig(freshCfg);
-      notifyAdmins(
-        `🕗 <b>BÁO CÁO ${cfg.schedule} (${tomorrowYmd})</b>\n\n${res.text}\n\n⏳ Còn <b>${res.pendingTotal}</b> chuyến thiếu thông tin → tự kiểm tra lại sau <b>15 phút</b>.`
-      );
-    } else {
-      freshCfg.nextCheckAt = 0;
-      freshCfg.activeTargetDate = '';
-      saveConfig(freshCfg);
-      notifyAdmins(
-        `🕗 <b>BÁO CÁO ${cfg.schedule} (${tomorrowYmd})</b>\n\n${res.text}\n\n🎉 <b>Đã gửi đủ toàn bộ các chuyến cho tất cả khách hàng!</b>`
-      );
+      const res = await runForCustomers(null, tomorrowYmd);
+      const freshCfg = loadConfig();
+      if (res.pendingTotal > 0 || res.pendingTotal === -1) {
+        freshCfg.nextCheckAt = Date.now() + RETRY_INTERVAL_MS;
+        saveConfig(freshCfg);
+        notifyAdmins(
+          `🕗 <b>BÁO CÁO ${cfg.schedule} (${tomorrowYmd})</b>\n\n${res.text}\n\n⏳ Còn <b>${Math.max(0, res.pendingTotal)}</b> chuyến thiếu thông tin → tự kiểm tra lại sau <b>15 phút</b>.`
+        );
+      } else {
+        freshCfg.nextCheckAt = 0;
+        freshCfg.activeTargetDate = '';
+        saveConfig(freshCfg);
+        notifyAdmins(
+          `🕗 <b>BÁO CÁO ${cfg.schedule} (${tomorrowYmd})</b>\n\n${res.text}\n\n🎉 <b>Đã gửi đủ toàn bộ các chuyến cho tất cả khách hàng!</b>`
+        );
+      }
+      return;
     }
-    return;
-  }
 
-  if (cfg.nextCheckAt > 0 && now >= cfg.nextCheckAt && cfg.activeTargetDate) {
-    const targetYmd = cfg.activeTargetDate;
-    const res = await runForCustomers(null, targetYmd);
-    const freshCfg = loadConfig();
-    if (res.pendingTotal > 0) {
-      freshCfg.nextCheckAt = Date.now() + RETRY_INTERVAL_MS;
-      saveConfig(freshCfg);
-      notifyAdmins(
-        `🔄 <b>KIỂM TRA BỔ SUNG (${targetYmd})</b>\n\n${res.text}\n\n⏳ Vẫn còn <b>${res.pendingTotal}</b> chuyến thiếu thông tin → kiểm tra lại sau <b>15 phút</b>.`
-      );
-    } else if (res.pendingTotal === 0) {
-      freshCfg.nextCheckAt = 0;
-      freshCfg.activeTargetDate = '';
-      saveConfig(freshCfg);
-      notifyAdmins(
-        `🔄 <b>KIỂM TRA BỔ SUNG (${targetYmd})</b>\n\n${res.text}\n\n🎉 <b>Đã gửi đủ toàn bộ các chuyến cho tất cả khách hàng!</b>`
-      );
+    if (cfg.nextCheckAt > 0 && now >= cfg.nextCheckAt && cfg.activeTargetDate) {
+      const targetYmd = cfg.activeTargetDate;
+      console.log(`[vsv-bot] Running 15m retry check for ${targetYmd}`);
+      const res = await runForCustomers(null, targetYmd);
+      const freshCfg = loadConfig();
+      if (res.pendingTotal === -1) {
+        freshCfg.nextCheckAt = Date.now() + 60 * 1000;
+        saveConfig(freshCfg);
+        return;
+      }
+      if (res.pendingTotal > 0) {
+        freshCfg.nextCheckAt = Date.now() + RETRY_INTERVAL_MS;
+        saveConfig(freshCfg);
+        notifyAdmins(
+          `🔄 <b>KIỂM TRA BỔ SUNG (${targetYmd})</b>\n\n${res.text}\n\n⏳ Vẫn còn <b>${res.pendingTotal}</b> chuyến thiếu thông tin → kiểm tra lại sau <b>15 phút</b>.`
+        );
+      } else if (res.pendingTotal === 0) {
+        freshCfg.nextCheckAt = 0;
+        freshCfg.activeTargetDate = '';
+        saveConfig(freshCfg);
+        notifyAdmins(
+          `🔄 <b>KIỂM TRA BỔ SUNG (${targetYmd})</b>\n\n${res.text}\n\n🎉 <b>Đã gửi đủ toàn bộ các chuyến cho tất cả khách hàng!</b>`
+        );
+      }
     }
+  } catch (err) {
+    console.error('[vsv-bot] Scheduler error:', err);
+    try {
+      const cfg = loadConfig();
+      if (cfg.activeTargetDate) {
+        cfg.nextCheckAt = Date.now() + 5 * 60 * 1000;
+        saveConfig(cfg);
+      }
+    } catch {}
   }
 }, 20000);
 
