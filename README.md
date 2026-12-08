@@ -30,7 +30,7 @@ bash setup-vps.sh
 
 ### Bước 3: Khởi chạy bằng PM2 (tự sống lại khi crash hoặc VPS reboot)
 ```bash
-pm2 start /root/zalo-tg/dist/index.js --name zalo-tg --node-args='--disable-warning=DEP0205'
+pm2 start /root/zalo-tg/dist/index.js --name zalo-tg --cwd /root/zalo-tg --node-args='--disable-warning=DEP0205'
 pm2 start /root/vsv-bot/index.js --name vsv-bot --cwd /root/vsv-bot --node-args='--dns-result-order=ipv4first'
 pm2 save
 pm2 startup
