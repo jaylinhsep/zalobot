@@ -1,0 +1,597 @@
+import 'dotenv/config';
+import fs from 'fs';
+import path from 'path';
+import { Telegraf } from 'telegraf';
+import { registerDashboardActions } from './dashboard.js';
+
+const BOT_TOKEN = process.env.BOT_TOKEN;
+if (!BOT_TOKEN) {
+  console.error('[vsv-bot] Missing BOT_TOKEN in .env');
+  process.exit(1);
+}
+
+const ADMIN_IDS = new Set(
+  (process.env.ADMIN_IDS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+);
+const PUSH_URL = (process.env.LOCAL_PUSH_URL || 'http://127.0.0.1:3005').replace(/\/+$/, '');
+const CONFIG_FILE = path.resolve('config.json');
+const SENT_FILE = path.resolve('sent.json');
+const RETRY_INTERVAL_MS = 15 * 60 * 1000; // 15 phut
+
+function loadConfig() {
+  if (!fs.existsSync(CONFIG_FILE)) {
+    const init = {
+      schedule: '18:00',
+      delayMs: 1500,
+      lastRunDate: '',
+      activeTargetDate: '',
+      nextCheckAt: 0,
+      customers: []
+    };
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify(init, null, 2));
+    return init;
+  }
+  return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+}
+
+function saveConfig(cfg) {
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2));
+}
+
+function loadSent() {
+  if (!fs.existsSync(SENT_FILE)) return {};
+  try {
+    return JSON.parse(fs.readFileSync(SENT_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function saveSent(sent) {
+  const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  for (const dateKey of Object.keys(sent)) {
+    if (dateKey < cutoff) delete sent[dateKey];
+  }
+  fs.writeFileSync(SENT_FILE, JSON.stringify(sent, null, 2));
+}
+
+function getVnNowParts() {
+  const now = new Date();
+  const fmt = (d) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' }).format(d);
+  const hm = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).format(now);
+  return {
+    todayYmd: fmt(now),
+    tomorrowYmd: fmt(new Date(now.getTime() + 1 * 24 * 60 * 60 * 1000)),
+    day2Ymd: fmt(new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000)),
+    hm
+  };
+}
+
+function parseDateArg(arg) {
+  const { todayYmd, tomorrowYmd, day2Ymd } = getVnNowParts();
+  if (!arg) return { dateYmd: null, consumed: false };
+  const lower = arg.toLowerCase();
+  if (lower === 'today' || lower === 'homnay') return { dateYmd: todayYmd, consumed: true };
+  if (lower === 'tomorrow' || lower === 'ngaymai') return { dateYmd: tomorrowYmd, consumed: true };
+  if (lower === 'ngaymot' || lower === 'day2') return { dateYmd: day2Ymd, consumed: true };
+  if (/^\d{4}-\d{2}-\d{2}$/.test(arg)) return { dateYmd: arg, consumed: true };
+  return { dateYmd: null, consumed: false };
+}
+
+function isRowComplete(row) {
+  const plate = String(row.bienSoXe || '').trim();
+  const driver = String(row.tenTaiXe || '').trim();
+  const phone = String(row.soDienThoai || '').trim();
+  return Boolean(plate && driver && driver !== 'Chưa có thông tin' && phone);
+}
+
+function getTripKey(c, row) {
+  return [
+    c.chuhang,
+    row.ngayTraHang || '',
+    row.chuyenTau || '',
+    row.soCont || '',
+    row.khoTra || '',
+    row.khachHang || '',
+    row.diaChi || '',
+    row.hangHoa || ''
+  ].join('|');
+}
+
+function getRulePriority(c) {
+  if (c.filterField === 'khoTra') return 0;
+  if (c.khachFilter) return 1;
+  return 2;
+}
+
+function filterRowsForRule(allRows, c) {
+  if (!c.khachFilter) return allRows;
+  const kw = c.khachFilter.toLowerCase();
+  return allRows.filter((r) =>
+    String((c.filterField === 'khoTra' ? r.khoTra : r.khachHang) || '').toLowerCase().includes(kw)
+  );
+}
+
+function getRowKey(c, row) {
+  return `${c.zaloId}|${getTripKey(c, row)}`;
+}
+
+function formatRow(row) {
+  return [
+    'THÔNG TIN GIAO HÀNG:',
+    `- Ngày trả hàng: ${row.ngayTraHang ?? ''}`,
+    `- Chuyến tàu: ${row.chuyenTau ?? ''}`,
+    `- Kho trả: ${row.khoTra ?? ''}`,
+    `- Địa Chỉ: ${row.diaChi ?? ''}`,
+    `- Số Cont: ${row.soCont ?? ''}`,
+    `- Số Seal: ${row.soSeal ?? ''}`,
+    `- Biển Số Xe: ${row.bienSoXe ?? ''}`,
+    `- Tên Tài Xế: ${row.tenTaiXe ?? ''}`,
+    `- Số Điện Thoại: ${row.soDienThoai ?? ''}`
+  ].join('\n');
+}
+
+async function fetchRowsByDate(chuhang, targetYmd) {
+  const url = `https://track.jaywoodstore.workers.dev/?chuhang=${encodeURIComponent(chuhang)}&refresh=1`;
+  const res = await fetch(url, { cache: 'no-store' });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || 'API error');
+  // Chi lay Hang Nhap (N) dung ngay muc tieu
+  return (data.rows || []).filter(
+    (r) =>
+      String(r.ngayTraHang || '').trim() === targetYmd &&
+      String(r.nhapXuat || '').trim().toUpperCase() === 'N'
+  );
+}
+
+let isRunning = false;
+
+async function runForCustomers(targetKey = null, forcedTargetYmd = null) {
+  if (isRunning) return { text: '⏳ Bot đang chạy một lượt gửi khác, vui lòng đợi...', pendingTotal: -1 };
+  isRunning = true;
+  try {
+    const cfg = loadConfig();
+    const sent = loadSent();
+    const targetYmd = forcedTargetYmd || getVnNowParts().tomorrowYmd;
+    if (!sent[targetYmd]) sent[targetYmd] = {};
+
+    const enabledAll = cfg.customers
+      .filter((c) => c.enabled !== false)
+      .sort((a, b) => getRulePriority(a) - getRulePriority(b));
+
+    const matchTarget = (c) => {
+      if (!targetKey) return true;
+      const kw = targetKey.toUpperCase();
+      return c.chuhang.toUpperCase() === kw || String(c.khachFilter || '').toUpperCase().includes(kw);
+    };
+
+    if (!enabledAll.some(matchTarget)) {
+      return { text: '⚠️ Chưa có cấu hình nào khớp.', pendingTotal: 0, targetYmd };
+    }
+
+    const rowsByChuhang = new Map();
+    for (const ch of [...new Set(enabledAll.map((c) => c.chuhang))]) {
+      rowsByChuhang.set(ch, await fetchRowsByDate(ch, targetYmd));
+    }
+
+    const claimedTrips = new Set();
+    const logs = [];
+    let pendingTotal = 0;
+
+    for (const c of enabledAll) {
+      const label = c.khachFilter
+        ? `${c.chuhang} [${c.khachFilter}]${c.filterField === 'khoTra' ? ' (Kho)' : ''}`
+        : c.chuhang;
+      const matchedRows = filterRowsForRule(rowsByChuhang.get(c.chuhang) || [], c);
+
+      const rows = [];
+      for (const row of matchedRows) {
+        const tKey = getTripKey(c, row);
+        if (claimedTrips.has(tKey)) continue;
+        claimedTrips.add(tKey);
+        rows.push(row);
+      }
+
+      if (!matchTarget(c)) continue;
+
+      try {
+        if (rows.length === 0) {
+          logs.push(`• ${label}: 0 chuyến (${targetYmd})`);
+          continue;
+        }
+
+        let newlySent = 0;
+        let updatedSent = 0;
+        let alreadySent = 0;
+        let missingInfo = 0;
+
+        for (const row of rows) {
+          const rKey = getRowKey(c, row);
+          const driverSig = [row.bienSoXe, row.tenTaiXe, row.soDienThoai]
+            .map((v) => String(v || '').trim())
+            .join('|');
+          const prev = sent[targetYmd][rKey];
+
+          if (prev && typeof prev === 'number') {
+            alreadySent++;
+            continue;
+          }
+          if (prev && prev.sig === driverSig) {
+            alreadySent++;
+            continue;
+          }
+          if (!isRowComplete(row)) {
+            missingInfo++;
+            continue;
+          }
+
+          let prefix = '';
+          if (prev && prev.sig !== driverSig) {
+            if (prev.msgId != null) {
+              try {
+                await fetch(`${PUSH_URL}/recall`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    zaloId: c.zaloId,
+                    type: 1,
+                    msgId: prev.msgId,
+                    cliMsgId: prev.cliMsgId || 0
+                  })
+                });
+              } catch {}
+            }
+            prefix = '🔄 CẬP NHẬT THAY ĐỔI TÀI XẾ:\n';
+          }
+
+          const text = prefix + formatRow(row);
+          const r = await fetch(`${PUSH_URL}/send`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ zaloId: c.zaloId, type: 1, text })
+          });
+          const j = await r.json();
+          if (!j.ok) throw new Error(j.error || 'Push failed');
+
+          sent[targetYmd][rKey] = {
+            sig: driverSig,
+            msgId: j.msgId ?? null,
+            cliMsgId: j.cliMsgId ?? 0,
+            updatedAt: Date.now()
+          };
+          saveSent(sent);
+
+          if (prev) updatedSent++;
+          else newlySent++;
+          await new Promise((res) => setTimeout(res, cfg.delayMs || 1500));
+        }
+
+        pendingTotal += missingInfo;
+        logs.push(
+          `✅ ${label} → ${c.zaloName || c.zaloId}: mới ${newlySent} | cập nhật ${updatedSent} | đã gửi ${alreadySent} | thiếu TT ${missingInfo}`
+        );
+      } catch (err) {
+        pendingTotal++;
+        logs.push(`❌ ${label}: lỗi ${err.message}`);
+      }
+    }
+
+    return { text: logs.join('\n'), pendingTotal, targetYmd };
+  } finally {
+    isRunning = false;
+  }
+}
+
+const bot = new Telegraf(BOT_TOKEN);
+bot.catch((err) => console.error('[vsv-bot] Telegraf error:', err));
+
+bot.use((ctx, next) => {
+  const uid = String(ctx.from?.id || '');
+  if (ADMIN_IDS.size > 0 && !ADMIN_IDS.has(uid)) {
+    return ctx.reply(`⛔ Bạn không có quyền dùng bot này (ID của bạn: ${uid}).`);
+  }
+  return next();
+});
+
+bot.start((ctx) =>
+  ctx.reply(
+    '🤖 Bot Kế Hoạch VSV → Zalo\n\n' +
+      '• /menu - Mở bảng điều khiển nhanh\n' +
+      '• /groups - Xem danh sách nhóm Zalo\n' +
+      '• /khach [ngày] [chuhang] - Xem khách hàng (Hàng Nhập N)\n' +
+      '• /kho [ngày] [chuhang] - Xem danh sách Kho trả (Hàng Nhập N)\n' +
+      '• /add <chuhang> <zaloId> [từ_khóa_khách] - Thêm rule theo khách\n' +
+      '• /addkho <chuhang> <zaloId> <từ_khóa_kho> - Thêm rule ưu tiên theo kho\n' +
+      '• /remove <STT hoặc chuhang> - Xóa rule\n' +
+      '• /list - Xem cấu hình & trạng thái hẹn giờ\n' +
+      '• /preview [homnay|ngaymai|ngaymot|YYYY-MM-DD] - Xem trước\n' +
+      '• /run [homnay|ngaymai|ngaymot|YYYY-MM-DD] [tên] - Gửi ngay\n' +
+      '• /settime <HH:MM> - Đổi giờ gửi tự động (mặc định 18:00)'
+  )
+);
+
+registerDashboardActions(bot, {
+  loadConfig,
+  saveConfig,
+  getVnNowParts,
+  runForCustomers,
+  pushUrl: PUSH_URL
+});
+
+bot.command('groups', async (ctx) => {
+  try {
+    const res = await fetch(`${PUSH_URL}/groups`);
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error);
+    if (!data.groups.length) return ctx.reply('Chưa tìm thấy nhóm Zalo nào.');
+    const lines = data.groups.map((g, i) => `${i + 1}. ${g.name}\n   ID: ${g.zaloId}`);
+    for (let i = 0; i < lines.length; i += 25) {
+      await ctx.reply(lines.slice(i, i + 25).join('\n\n'));
+    }
+  } catch (err) {
+    ctx.reply(`❌ Lỗi lấy nhóm Zalo: ${err.message}`);
+  }
+});
+
+async function listFieldCounts(ctx, fieldName, titleLabel) {
+  const args = ctx.message.text.trim().split(/\s+/).slice(1);
+  const p0 = parseDateArg(args[0]);
+  let chuhang = 'VSV';
+  let targetYmd = getVnNowParts().tomorrowYmd;
+  if (p0.consumed) {
+    targetYmd = p0.dateYmd;
+    if (args[1]) chuhang = args[1].toUpperCase();
+  } else {
+    if (args[0]) chuhang = args[0].toUpperCase();
+    const p1 = parseDateArg(args[1]);
+    if (p1.consumed) targetYmd = p1.dateYmd;
+  }
+  try {
+    const rows = await fetchRowsByDate(chuhang, targetYmd);
+    const counts = new Map();
+    for (const r of rows) {
+      const k = r[fieldName] || '(Trống)';
+      counts.set(k, (counts.get(k) || 0) + 1);
+    }
+    if (!counts.size) return ctx.reply(`Không có chuyến Nhập (N) nào cho ${chuhang} ngày ${targetYmd}.`);
+    const lines = [...counts.entries()].map(([k, n], i) => `${i + 1}. ${k} (${n} chuyến)`);
+    ctx.reply(`📋 ${titleLabel} ${chuhang} ngày ${targetYmd} (chỉ Hàng Nhập):\n\n${lines.join('\n')}`);
+  } catch (err) {
+    ctx.reply(`❌ Lỗi: ${err.message}`);
+  }
+}
+
+bot.command('khach', (ctx) => listFieldCounts(ctx, 'khachHang', 'Khách hàng'));
+bot.command('kho', (ctx) => listFieldCounts(ctx, 'khoTra', 'Kho trả'));
+
+async function handleAddRule(ctx, filterField) {
+  const parts = ctx.message.text.trim().split(/\s+/);
+  const minArgs = filterField === 'khoTra' ? 4 : 3;
+  if (parts.length < minArgs) {
+    return ctx.reply(
+      filterField === 'khoTra'
+        ? 'Cú pháp: /addkho <chuhang> <zaloId> <từ_khóa_kho>\nVí dụ: /addkho VSV 3708084055492340286 Cty Sơn Kenny'
+        : 'Cú pháp:\n• Gửi hết: /add VSV <zaloId>\n• Lọc theo khách: /add VSV <zaloId> <từ_khóa_khách>'
+    );
+  }
+  const chuhang = parts[1].toUpperCase();
+  const zaloId = parts[2];
+  const khachFilter = parts.slice(3).join(' ').trim();
+
+  let zaloName = zaloId;
+  try {
+    const res = await fetch(`${PUSH_URL}/groups`);
+    const data = await res.json();
+    const found = (data.groups || []).find((g) => g.zaloId === zaloId);
+    if (found) zaloName = found.name;
+  } catch {}
+
+  const cfg = loadConfig();
+  const idx = cfg.customers.findIndex(
+    (c) =>
+      c.chuhang.toUpperCase() === chuhang &&
+      c.zaloId === zaloId &&
+      (c.filterField || 'khachHang') === filterField &&
+      (c.khachFilter || '').toLowerCase() === khachFilter.toLowerCase()
+  );
+  const item = {
+    chuhang,
+    zaloId,
+    zaloName,
+    khachFilter,
+    ...(filterField === 'khoTra' ? { filterField: 'khoTra' } : {}),
+    enabled: true
+  };
+  if (idx >= 0) cfg.customers[idx] = item;
+  else cfg.customers.push(item);
+  saveConfig(cfg);
+
+  const label =
+    filterField === 'khoTra'
+      ? `${chuhang} [Kho: ${khachFilter}]`
+      : khachFilter
+        ? `${chuhang} [Khách: ${khachFilter}]`
+        : `${chuhang} [Tất cả]`;
+  ctx.reply(`✅ Đã lưu: ${label} → ${zaloName} (${zaloId})`);
+}
+
+bot.command('add', (ctx) => handleAddRule(ctx, 'khachHang'));
+bot.command('addkho', (ctx) => handleAddRule(ctx, 'khoTra'));
+
+bot.command('remove', (ctx) => {
+  const parts = ctx.message.text.trim().split(/\s+/);
+  const cfg = loadConfig();
+  const arg = parts[1];
+  if (!arg) return ctx.reply('Cú pháp: /remove <STT trong /list> hoặc /remove <chuhang>');
+  const num = Number(arg);
+  if (Number.isInteger(num) && num >= 1 && num <= cfg.customers.length) {
+    const removed = cfg.customers.splice(num - 1, 1)[0];
+    saveConfig(cfg);
+    return ctx.reply(`🗑 Đã xóa #${num}: ${removed.chuhang} ${removed.khachFilter || ''}`);
+  }
+  const before = cfg.customers.length;
+  cfg.customers = cfg.customers.filter((c) => c.chuhang.toUpperCase() !== arg.toUpperCase());
+  saveConfig(cfg);
+  ctx.reply(`🗑 Đã xóa ${before - cfg.customers.length} mục của ${arg.toUpperCase()}`);
+});
+
+bot.command('list', (ctx) => {
+  const cfg = loadConfig();
+  let retryInfo = 'Không có lượt chờ bổ sung';
+  if (cfg.nextCheckAt && cfg.activeTargetDate) {
+    const vnTime = new Intl.DateTimeFormat('vi-VN', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+      hour: '2-digit',
+      minute: '2-digit'
+    }).format(new Date(cfg.nextCheckAt));
+    retryInfo = `Đang theo dõi ngày ${cfg.activeTargetDate} · check lại lúc ${vnTime}`;
+  }
+  if (!cfg.customers.length) {
+    return ctx.reply(`⏰ Giờ chạy: ${cfg.schedule} (VN)\n🔄 ${retryInfo}\nChưa có cấu hình.`);
+  }
+  const lines = cfg.customers.map((c, i) => {
+    const state = c.enabled === false ? ' [TẮT]' : '';
+    const tag =
+      c.filterField === 'khoTra'
+        ? `[Kho: ${c.khachFilter}]`
+        : c.khachFilter
+          ? `[Khách: ${c.khachFilter}]`
+          : '[Tất cả]';
+    return `${i + 1}. ${c.chuhang} ${tag}${state} → ${c.zaloName || c.zaloId} (${c.zaloId})`;
+  });
+  ctx.reply(`⏰ Giờ chạy: ${cfg.schedule} (VN)\n🔄 ${retryInfo}\n\n${lines.join('\n')}`);
+});
+
+bot.command('preview', async (ctx) => {
+  const args = ctx.message.text.trim().split(/\s+/).slice(1);
+  const { dateYmd } = parseDateArg(args[0]);
+  const targetYmd = dateYmd || getVnNowParts().tomorrowYmd;
+  const cfg = loadConfig();
+  const sent = loadSent();
+  const enabledAll = cfg.customers
+    .filter((c) => c.enabled !== false)
+    .sort((a, b) => getRulePriority(a) - getRulePriority(b));
+  if (!enabledAll.length) return ctx.reply('Chưa có cấu hình nào. Dùng /khach VSV để xem danh sách khách.');
+
+  const rowsByChuhang = new Map();
+  for (const ch of [...new Set(enabledAll.map((c) => c.chuhang))]) {
+    rowsByChuhang.set(ch, await fetchRowsByDate(ch, targetYmd));
+  }
+
+  const claimedTrips = new Set();
+  const out = [];
+  for (const c of enabledAll) {
+    const label = c.khachFilter ? `${c.chuhang} [${c.khachFilter}]` : c.chuhang;
+    try {
+      const matched = filterRowsForRule(rowsByChuhang.get(c.chuhang) || [], c);
+      const rows = [];
+      for (const r of matched) {
+        const tKey = getTripKey(c, r);
+        if (claimedTrips.has(tKey)) continue;
+        claimedTrips.add(tKey);
+        rows.push(r);
+      }
+      let daGui = 0;
+      let sanSang = 0;
+      let thieu = 0;
+      for (const r of rows) {
+        if (sent[targetYmd]?.[getRowKey(c, r)]) daGui++;
+        else if (isRowComplete(r)) sanSang++;
+        else thieu++;
+      }
+      const tag = c.filterField === 'khoTra' ? ' (Kho)' : '';
+      out.push(`• ${label}${tag} (${targetYmd}): tổng ${rows.length} | đã gửi ${daGui} | sẵn sàng ${sanSang} | thiếu TT ${thieu}`);
+    } catch (err) {
+      out.push(`❌ ${label}: ${err.message}`);
+    }
+  }
+  ctx.reply(out.join('\n'));
+});
+
+bot.command('run', async (ctx) => {
+  const args = ctx.message.text.trim().split(/\s+/).slice(1);
+  const { dateYmd, consumed } = parseDateArg(args[0]);
+  const targetYmd = dateYmd || getVnNowParts().tomorrowYmd;
+  const targetKey = (consumed ? args.slice(1) : args).join(' ').trim() || null;
+  await ctx.reply(`⏳ Đang kiểm tra chuyến Nhập (N) ngày ${targetYmd} (chỉ gửi dòng đủ Biển số/Tài xế/SĐT)...`);
+  const res = await runForCustomers(targetKey, targetYmd);
+  ctx.reply(res.text);
+});
+
+bot.command('settime', (ctx) => {
+  const parts = ctx.message.text.trim().split(/\s+/);
+  if (!/^\d{2}:\d{2}$/.test(parts[1] || '')) return ctx.reply('Cú pháp: /settime 18:00');
+  const cfg = loadConfig();
+  cfg.schedule = parts[1];
+  saveConfig(cfg);
+  ctx.reply(`✅ Đã đổi giờ gửi tự động thành ${cfg.schedule} (giờ VN)`);
+});
+
+function notifyAdmins(msg) {
+  for (const adminId of ADMIN_IDS) {
+    bot.telegram.sendMessage(adminId, msg).catch(() => {});
+  }
+}
+
+setInterval(async () => {
+  const cfg = loadConfig();
+  const { todayYmd, tomorrowYmd, hm } = getVnNowParts();
+  const now = Date.now();
+
+  if (hm === cfg.schedule && cfg.lastRunDate !== todayYmd) {
+    cfg.lastRunDate = todayYmd;
+    cfg.activeTargetDate = tomorrowYmd;
+    cfg.nextCheckAt = 0;
+    saveConfig(cfg);
+
+    const res = await runForCustomers(null, tomorrowYmd);
+    const freshCfg = loadConfig();
+    if (res.pendingTotal > 0) {
+      freshCfg.nextCheckAt = Date.now() + RETRY_INTERVAL_MS;
+      saveConfig(freshCfg);
+      notifyAdmins(
+        `🕗 Báo cáo ${cfg.schedule} (${tomorrowYmd}):\n\n${res.text}\n\n⏳ Còn ${res.pendingTotal} chuyến thiếu thông tin → tự kiểm tra lại sau 15 phút.`
+      );
+    } else {
+      freshCfg.nextCheckAt = 0;
+      freshCfg.activeTargetDate = '';
+      saveConfig(freshCfg);
+      notifyAdmins(
+        `🕗 Báo cáo ${cfg.schedule} (${tomorrowYmd}):\n\n${res.text}\n\n🎉 Đã gửi đủ toàn bộ các chuyến cho tất cả khách hàng!`
+      );
+    }
+    return;
+  }
+
+  if (cfg.nextCheckAt > 0 && now >= cfg.nextCheckAt && cfg.activeTargetDate) {
+    const targetYmd = cfg.activeTargetDate;
+    const res = await runForCustomers(null, targetYmd);
+    const freshCfg = loadConfig();
+    if (res.pendingTotal > 0) {
+      freshCfg.nextCheckAt = Date.now() + RETRY_INTERVAL_MS;
+      saveConfig(freshCfg);
+      notifyAdmins(
+        `🔄 Kiểm tra bổ sung (${targetYmd}):\n\n${res.text}\n\n⏳ Vẫn còn ${res.pendingTotal} chuyến thiếu thông tin → kiểm tra lại sau 15 phút.`
+      );
+    } else if (res.pendingTotal === 0) {
+      freshCfg.nextCheckAt = 0;
+      freshCfg.activeTargetDate = '';
+      saveConfig(freshCfg);
+      notifyAdmins(
+        `🔄 Kiểm tra bổ sung (${targetYmd}):\n\n${res.text}\n\n🎉 Đã gửi đủ toàn bộ các chuyến cho tất cả khách hàng!`
+      );
+    }
+  }
+}, 20000);
+
+bot.launch();
+console.log('vsv-bot started!');
