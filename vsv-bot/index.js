@@ -656,9 +656,15 @@ bot.command('settime', (ctx) => {
   ctx.reply(`✅ Đã đổi giờ gửi tự động thành ${cfg.schedule} (giờ VN)`);
 });
 
-function notifyAdmins(msg) {
+async function notifyAdmins(msg) {
+  const safeMsg = msg.length > 4000 ? msg.slice(0, 3980) + '\n... (rút gọn)' : msg;
   for (const adminId of ADMIN_IDS) {
-    bot.telegram.sendMessage(adminId, msg, { parse_mode: 'HTML' }).catch(() => {});
+    try {
+      await bot.telegram.sendMessage(adminId, safeMsg, { parse_mode: 'HTML' });
+    } catch (err) {
+      console.error(`[vsv-bot] notifyAdmins(${adminId}) failed:`, err?.message || err);
+      await bot.telegram.sendMessage(adminId, safeMsg.replace(/<[^>]+>/g, '')).catch(() => {});
+    }
   }
 }
 
