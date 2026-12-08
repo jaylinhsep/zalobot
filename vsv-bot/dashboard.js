@@ -72,14 +72,14 @@ export function registerDashboardActions(bot, deps) {
     await ctx.answerCbQuery('Đang quét ngày mai...');
     const { tomorrowYmd } = getVnNowParts();
     const res = await runForCustomers(null, tomorrowYmd);
-    await ctx.reply(`🔍 Kết quả quét ngày mai (${tomorrowYmd}):\n\n${res.text}`);
+    await ctx.reply(`🔍 <b>Kết quả quét ngày mai (${tomorrowYmd})</b>\n\n${res.text}`, { parse_mode: 'HTML' });
   });
 
   bot.action('dash_scan_today', async (ctx) => {
     await ctx.answerCbQuery('Đang quét hôm nay...');
     const { todayYmd } = getVnNowParts();
     const res = await runForCustomers(null, todayYmd);
-    await ctx.reply(`📅 Kết quả quét hôm nay (${todayYmd}):\n\n${res.text}`);
+    await ctx.reply(`📅 <b>Kết quả quét hôm nay (${todayYmd})</b>\n\n${res.text}`, { parse_mode: 'HTML' });
   });
 
   bot.action('dash_add_kho', async (ctx) => {

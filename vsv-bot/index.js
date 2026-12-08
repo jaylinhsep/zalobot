@@ -120,6 +120,13 @@ function filterRowsForRule(allRows, c) {
   );
 }
 
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 function getRowKey(c, row) {
   return `${c.zaloId}|${getTripKey(c, row)}`;
 }
@@ -190,6 +197,8 @@ async function runForCustomers(targetKey = null, forcedTargetYmd = null) {
     const emptyNames = [];
     const errorBlocks = [];
     let pendingTotal = 0;
+    let totalTripsAll = 0;
+    let totalSentAll = 0;
     let totalMissingTrips = 0;
     let doneTripSum = 0;
 
@@ -197,6 +206,7 @@ async function runForCustomers(targetKey = null, forcedTargetYmd = null) {
       const shortName = c.khachFilter
         ? `${c.khachFilter}${c.filterField === 'khoTra' ? ' (Kho)' : ''}`
         : c.chuhang;
+      const safeName = escapeHtml(shortName);
       const matchedRows = filterRowsForRule(rowsByChuhang.get(c.chuhang) || [], c);
 
       const rows = [];
@@ -211,7 +221,7 @@ async function runForCustomers(targetKey = null, forcedTargetYmd = null) {
 
       try {
         if (rows.length === 0) {
-          emptyNames.push(shortName);
+          emptyNames.push(`• ${safeName}`);
           continue;
         }
 
@@ -284,47 +294,52 @@ async function runForCustomers(targetKey = null, forcedTargetYmd = null) {
         }
 
         const totalSentNow = alreadySent + newlySent + updatedSent;
+        totalTripsAll += rows.length;
+        totalSentAll += totalSentNow;
         pendingTotal += missingInfo;
 
         if (newlySent > 0 || updatedSent > 0) {
           const parts = [];
-          if (newlySent > 0) parts.push(`+${newlySent} mới`);
-          if (updatedSent > 0) parts.push(`🔄 ${updatedSent} đổi tài xế`);
-          changedBlocks.push(`• ${shortName}: ${parts.join(' | ')} (${totalSentNow}/${rows.length})`);
+          if (newlySent > 0) parts.push(`<b>+${newlySent}</b> mới`);
+          if (updatedSent > 0) parts.push(`🔄 <b>${updatedSent}</b> đổi tài xế`);
+          changedBlocks.push(`• <b>${safeName}</b> — ${parts.join(' · ')} (<code>${totalSentNow}/${rows.length}</code>)`);
         }
 
         if (missingInfo > 0) {
           totalMissingTrips += missingInfo;
-          const contStr = missingConts.slice(0, 5).join(', ') + (missingConts.length > 5 ? ', ...' : '');
-          missingBlocks.push(`• ${shortName}: ${totalSentNow}/${rows.length} · thiếu ${missingInfo} (${contStr})`);
+          const contBadges = missingConts.slice(0, 6).map((x) => `<code>${escapeHtml(x)}</code>`).join(', ');
+          const extra = missingConts.length > 6 ? ` <i>(+${missingConts.length - 6})</i>` : '';
+          missingBlocks.push(`• <b>${safeName}</b> — <code>${totalSentNow}/${rows.length}</code> (thiếu <b>${missingInfo}</b>)\n  └ ${contBadges}${extra}`);
         } else {
           doneTripSum += rows.length;
-          doneBlocks.push(`• ${shortName}: ${totalSentNow}/${rows.length}`);
+          doneBlocks.push(`• <b>${safeName}</b> — <code>${totalSentNow}/${rows.length}</code>`);
         }
       } catch (err) {
         pendingTotal++;
-        errorBlocks.push(`• ${shortName}: ${err.message}`);
+        errorBlocks.push(`• <b>${safeName}</b>: <code>${escapeHtml(err.message)}</code>`);
       }
     }
 
-    const sections = [];
+    const sections = [
+      `📊 <i>Tổng: <b>${totalTripsAll}</b> chuyến · Đã gửi: <b>${totalSentAll}</b> · Thiếu TT: <b>${totalMissingTrips}</b></i>`
+    ];
     if (missingBlocks.length) {
-      sections.push(`⏳ CÒN THIẾU THÔNG TIN (${totalMissingTrips} chuyến):\n${missingBlocks.join('\n')}`);
+      sections.push(`⏳ <b>CÒN THIẾU THÔNG TIN (${missingBlocks.length} khách · ${totalMissingTrips} chuyến)</b>\n<blockquote>${missingBlocks.join('\n')}</blockquote>`);
     }
     if (changedBlocks.length) {
-      sections.push(`📤 VỪA GỬI / CẬP NHẬT LƯỢT NÀY:\n${changedBlocks.join('\n')}`);
+      sections.push(`📤 <b>VỪA GỬI / CẬP NHẬT LƯỢT NÀY</b>\n<blockquote>${changedBlocks.join('\n')}</blockquote>`);
     }
     if (doneBlocks.length) {
-      sections.push(`✅ ĐÃ GỬI ĐỦ (${doneBlocks.length} khách · ${doneTripSum} chuyến):\n${doneBlocks.join('\n')}`);
+      sections.push(`✅ <b>ĐÃ GỬI ĐỦ (${doneBlocks.length} khách · ${doneTripSum} chuyến)</b>\n<blockquote expandable>${doneBlocks.join('\n')}</blockquote>`);
     }
     if (errorBlocks.length) {
-      sections.push(`❌ LỖI:\n${errorBlocks.join('\n')}`);
+      sections.push(`❌ <b>LỖI (${errorBlocks.length})</b>\n<blockquote>${errorBlocks.join('\n')}</blockquote>`);
     }
     if (emptyNames.length) {
-      sections.push(`⚪ Không có chuyến (${emptyNames.length}): ${emptyNames.join(', ')}`);
+      sections.push(`⚪ <b>KHÔNG CÓ CHUYẾN (${emptyNames.length} khách)</b>\n<blockquote expandable>${emptyNames.join('\n')}</blockquote>`);
     }
 
-    return { text: sections.join('\n\n') || 'Không có dữ liệu.', pendingTotal, targetYmd };
+    return { text: sections.join('\n\n'), pendingTotal, targetYmd };
   } finally {
     isRunning = false;
   }
@@ -531,12 +546,17 @@ bot.command('preview', async (ctx) => {
   const doneBlocks = [];
   const emptyNames = [];
   const errorBlocks = [];
+  let totalTrips = 0;
+  let totalSent = 0;
+  let totalReady = 0;
+  let totalMissing = 0;
   let doneTripSum = 0;
 
   for (const c of enabledAll) {
     const shortName = c.khachFilter
       ? `${c.khachFilter}${c.filterField === 'khoTra' ? ' (Kho)' : ''}`
       : c.chuhang;
+    const safeName = escapeHtml(shortName);
     try {
       const matched = filterRowsForRule(rowsByChuhang.get(c.chuhang) || [], c);
       const rows = [];
@@ -547,7 +567,7 @@ bot.command('preview', async (ctx) => {
         rows.push(r);
       }
       if (rows.length === 0) {
-        emptyNames.push(shortName);
+        emptyNames.push(`• ${safeName}`);
         continue;
       }
       let daGui = 0;
@@ -562,29 +582,47 @@ bot.command('preview', async (ctx) => {
           missingConts.push(String(r.soCont || '').trim() || String(r.khoTra || 'chưa rõ').trim());
         }
       }
+      totalTrips += rows.length;
+      totalSent += daGui;
+      totalReady += sanSang;
+      totalMissing += thieu;
+
       if (sanSang > 0 || thieu > 0) {
-        const parts = [`đã gửi ${daGui}/${rows.length}`];
-        if (sanSang > 0) parts.push(`sẵn sàng ${sanSang}`);
-        if (thieu > 0) {
-          const contStr = missingConts.slice(0, 5).join(', ') + (missingConts.length > 5 ? ', ...' : '');
-          parts.push(`thiếu ${thieu} (${contStr})`);
+        const badges = [];
+        if (sanSang > 0) badges.push(`sẵn sàng <b>${sanSang}</b>`);
+        if (thieu > 0) badges.push(`thiếu <b>${thieu}</b>`);
+        let line = `• <b>${safeName}</b> — <code>${daGui}/${rows.length}</code> (${badges.join(' · ')})`;
+        if (missingConts.length) {
+          const contBadges = missingConts.slice(0, 6).map((x) => `<code>${escapeHtml(x)}</code>`).join(', ');
+          const extra = missingConts.length > 6 ? ` <i>(+${missingConts.length - 6})</i>` : '';
+          line += `\n  └ ${contBadges}${extra}`;
         }
-        pendingBlocks.push(`• ${shortName}: ${parts.join(' | ')}`);
+        pendingBlocks.push(line);
       } else {
         doneTripSum += rows.length;
-        doneBlocks.push(`• ${shortName}: ${daGui}/${rows.length}`);
+        doneBlocks.push(`• <b>${safeName}</b> — <code>${daGui}/${rows.length}</code>`);
       }
     } catch (err) {
-      errorBlocks.push(`• ${shortName}: ${err.message}`);
+      errorBlocks.push(`• <b>${safeName}</b>: <code>${escapeHtml(err.message)}</code>`);
     }
   }
 
-  const sections = [`📋 XEM TRƯỚC KẾ HOẠCH (${targetYmd})`];
-  if (pendingBlocks.length) sections.push(`⏳ CHƯA GỬI / THIẾU THÔNG TIN:\n${pendingBlocks.join('\n')}`);
-  if (doneBlocks.length) sections.push(`✅ ĐÃ GỬI ĐỦ (${doneBlocks.length} khách · ${doneTripSum} chuyến):\n${doneBlocks.join('\n')}`);
-  if (errorBlocks.length) sections.push(`❌ LỖI:\n${errorBlocks.join('\n')}`);
-  if (emptyNames.length) sections.push(`⚪ Không có chuyến (${emptyNames.length}): ${emptyNames.join(', ')}`);
-  ctx.reply(sections.join('\n\n'));
+  const sections = [
+    `📋 <b>XEM TRƯỚC KẾ HOẠCH (${targetYmd})</b>\n<i>Tổng: <b>${totalTrips}</b> chuyến · Đã gửi: <b>${totalSent}</b> · Sẵn sàng: <b>${totalReady}</b> · Thiếu TT: <b>${totalMissing}</b></i>`
+  ];
+  if (pendingBlocks.length) {
+    sections.push(`⏳ <b>CHƯA GỬI / THIẾU THÔNG TIN (${pendingBlocks.length} khách)</b>\n<blockquote>${pendingBlocks.join('\n')}</blockquote>`);
+  }
+  if (doneBlocks.length) {
+    sections.push(`✅ <b>ĐÃ GỬI ĐỦ (${doneBlocks.length} khách · ${doneTripSum} chuyến)</b>\n<blockquote expandable>${doneBlocks.join('\n')}</blockquote>`);
+  }
+  if (errorBlocks.length) {
+    sections.push(`❌ <b>LỖI (${errorBlocks.length})</b>\n<blockquote>${errorBlocks.join('\n')}</blockquote>`);
+  }
+  if (emptyNames.length) {
+    sections.push(`⚪ <b>KHÔNG CÓ CHUYẾN (${emptyNames.length} khách)</b>\n<blockquote expandable>${emptyNames.join('\n')}</blockquote>`);
+  }
+  ctx.reply(sections.join('\n\n'), { parse_mode: 'HTML' });
 });
 
 bot.command('run', async (ctx) => {
@@ -592,9 +630,9 @@ bot.command('run', async (ctx) => {
   const { dateYmd, consumed } = parseDateArg(args[0]);
   const targetYmd = dateYmd || getVnNowParts().tomorrowYmd;
   const targetKey = (consumed ? args.slice(1) : args).join(' ').trim() || null;
-  await ctx.reply(`⏳ Đang kiểm tra chuyến Nhập (N) ngày ${targetYmd} (chỉ gửi dòng đủ Biển số/Tài xế/SĐT)...`);
+  await ctx.reply(`⏳ Đang kiểm tra chuyến Nhập (N) ngày <code>${targetYmd}</code>...`, { parse_mode: 'HTML' });
   const res = await runForCustomers(targetKey, targetYmd);
-  ctx.reply(res.text);
+  ctx.reply(`📦 <b>KẾT QUẢ GỬI (${res.targetYmd || targetYmd})</b>\n\n${res.text}`, { parse_mode: 'HTML' });
 });
 
 bot.command('settime', (ctx) => {
@@ -608,7 +646,7 @@ bot.command('settime', (ctx) => {
 
 function notifyAdmins(msg) {
   for (const adminId of ADMIN_IDS) {
-    bot.telegram.sendMessage(adminId, msg).catch(() => {});
+    bot.telegram.sendMessage(adminId, msg, { parse_mode: 'HTML' }).catch(() => {});
   }
 }
 
@@ -629,14 +667,14 @@ setInterval(async () => {
       freshCfg.nextCheckAt = Date.now() + RETRY_INTERVAL_MS;
       saveConfig(freshCfg);
       notifyAdmins(
-        `🕗 Báo cáo ${cfg.schedule} (${tomorrowYmd}):\n\n${res.text}\n\n⏳ Còn ${res.pendingTotal} chuyến thiếu thông tin → tự kiểm tra lại sau 15 phút.`
+        `🕗 <b>BÁO CÁO ${cfg.schedule} (${tomorrowYmd})</b>\n\n${res.text}\n\n⏳ Còn <b>${res.pendingTotal}</b> chuyến thiếu thông tin → tự kiểm tra lại sau <b>15 phút</b>.`
       );
     } else {
       freshCfg.nextCheckAt = 0;
       freshCfg.activeTargetDate = '';
       saveConfig(freshCfg);
       notifyAdmins(
-        `🕗 Báo cáo ${cfg.schedule} (${tomorrowYmd}):\n\n${res.text}\n\n🎉 Đã gửi đủ toàn bộ các chuyến cho tất cả khách hàng!`
+        `🕗 <b>BÁO CÁO ${cfg.schedule} (${tomorrowYmd})</b>\n\n${res.text}\n\n🎉 <b>Đã gửi đủ toàn bộ các chuyến cho tất cả khách hàng!</b>`
       );
     }
     return;
@@ -650,14 +688,14 @@ setInterval(async () => {
       freshCfg.nextCheckAt = Date.now() + RETRY_INTERVAL_MS;
       saveConfig(freshCfg);
       notifyAdmins(
-        `🔄 Kiểm tra bổ sung (${targetYmd}):\n\n${res.text}\n\n⏳ Vẫn còn ${res.pendingTotal} chuyến thiếu thông tin → kiểm tra lại sau 15 phút.`
+        `🔄 <b>KIỂM TRA BỔ SUNG (${targetYmd})</b>\n\n${res.text}\n\n⏳ Vẫn còn <b>${res.pendingTotal}</b> chuyến thiếu thông tin → kiểm tra lại sau <b>15 phút</b>.`
       );
     } else if (res.pendingTotal === 0) {
       freshCfg.nextCheckAt = 0;
       freshCfg.activeTargetDate = '';
       saveConfig(freshCfg);
       notifyAdmins(
-        `🔄 Kiểm tra bổ sung (${targetYmd}):\n\n${res.text}\n\n🎉 Đã gửi đủ toàn bộ các chuyến cho tất cả khách hàng!`
+        `🔄 <b>KIỂM TRA BỔ SUNG (${targetYmd})</b>\n\n${res.text}\n\n🎉 <b>Đã gửi đủ toàn bộ các chuyến cho tất cả khách hàng!</b>`
       );
     }
   }
