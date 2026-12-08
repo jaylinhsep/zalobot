@@ -184,12 +184,18 @@ async function runForCustomers(targetKey = null, forcedTargetYmd = null) {
     }
 
     const claimedTrips = new Set();
-    const logs = [];
+    const missingBlocks = [];
+    const changedBlocks = [];
+    const doneBlocks = [];
+    const emptyNames = [];
+    const errorBlocks = [];
     let pendingTotal = 0;
+    let totalMissingTrips = 0;
+    let doneTripSum = 0;
 
     for (const c of enabledAll) {
-      const label = c.khachFilter
-        ? `${c.chuhang} [${c.khachFilter}]${c.filterField === 'khoTra' ? ' (Kho)' : ''}`
+      const shortName = c.khachFilter
+        ? `${c.khachFilter}${c.filterField === 'khoTra' ? ' (Kho)' : ''}`
         : c.chuhang;
       const matchedRows = filterRowsForRule(rowsByChuhang.get(c.chuhang) || [], c);
 
@@ -205,7 +211,7 @@ async function runForCustomers(targetKey = null, forcedTargetYmd = null) {
 
       try {
         if (rows.length === 0) {
-          logs.push(`• ${label}: 0 chuyến (${targetYmd})`);
+          emptyNames.push(shortName);
           continue;
         }
 
@@ -213,6 +219,7 @@ async function runForCustomers(targetKey = null, forcedTargetYmd = null) {
         let updatedSent = 0;
         let alreadySent = 0;
         let missingInfo = 0;
+        const missingConts = [];
 
         for (const row of rows) {
           const rKey = getRowKey(c, row);
@@ -231,6 +238,7 @@ async function runForCustomers(targetKey = null, forcedTargetYmd = null) {
           }
           if (!isRowComplete(row)) {
             missingInfo++;
+            missingConts.push(String(row.soCont || '').trim() || String(row.khoTra || 'chưa rõ').trim());
             continue;
           }
 
@@ -275,17 +283,48 @@ async function runForCustomers(targetKey = null, forcedTargetYmd = null) {
           await new Promise((res) => setTimeout(res, cfg.delayMs || 1500));
         }
 
+        const totalSentNow = alreadySent + newlySent + updatedSent;
         pendingTotal += missingInfo;
-        logs.push(
-          `✅ ${label} → ${c.zaloName || c.zaloId}: mới ${newlySent} | cập nhật ${updatedSent} | đã gửi ${alreadySent} | thiếu TT ${missingInfo}`
-        );
+
+        if (newlySent > 0 || updatedSent > 0) {
+          const parts = [];
+          if (newlySent > 0) parts.push(`+${newlySent} mới`);
+          if (updatedSent > 0) parts.push(`🔄 ${updatedSent} đổi tài xế`);
+          changedBlocks.push(`• ${shortName}: ${parts.join(' | ')} (${totalSentNow}/${rows.length})`);
+        }
+
+        if (missingInfo > 0) {
+          totalMissingTrips += missingInfo;
+          const contStr = missingConts.slice(0, 5).join(', ') + (missingConts.length > 5 ? ', ...' : '');
+          missingBlocks.push(`• ${shortName}: ${totalSentNow}/${rows.length} · thiếu ${missingInfo} (${contStr})`);
+        } else {
+          doneTripSum += rows.length;
+          doneBlocks.push(`• ${shortName}: ${totalSentNow}/${rows.length}`);
+        }
       } catch (err) {
         pendingTotal++;
-        logs.push(`❌ ${label}: lỗi ${err.message}`);
+        errorBlocks.push(`• ${shortName}: ${err.message}`);
       }
     }
 
-    return { text: logs.join('\n'), pendingTotal, targetYmd };
+    const sections = [];
+    if (missingBlocks.length) {
+      sections.push(`⏳ CÒN THIẾU THÔNG TIN (${totalMissingTrips} chuyến):\n${missingBlocks.join('\n')}`);
+    }
+    if (changedBlocks.length) {
+      sections.push(`📤 VỪA GỬI / CẬP NHẬT LƯỢT NÀY:\n${changedBlocks.join('\n')}`);
+    }
+    if (doneBlocks.length) {
+      sections.push(`✅ ĐÃ GỬI ĐỦ (${doneBlocks.length} khách · ${doneTripSum} chuyến):\n${doneBlocks.join('\n')}`);
+    }
+    if (errorBlocks.length) {
+      sections.push(`❌ LỖI:\n${errorBlocks.join('\n')}`);
+    }
+    if (emptyNames.length) {
+      sections.push(`⚪ Không có chuyến (${emptyNames.length}): ${emptyNames.join(', ')}`);
+    }
+
+    return { text: sections.join('\n\n') || 'Không có dữ liệu.', pendingTotal, targetYmd };
   } finally {
     isRunning = false;
   }
@@ -488,9 +527,16 @@ bot.command('preview', async (ctx) => {
   }
 
   const claimedTrips = new Set();
-  const out = [];
+  const pendingBlocks = [];
+  const doneBlocks = [];
+  const emptyNames = [];
+  const errorBlocks = [];
+  let doneTripSum = 0;
+
   for (const c of enabledAll) {
-    const label = c.khachFilter ? `${c.chuhang} [${c.khachFilter}]` : c.chuhang;
+    const shortName = c.khachFilter
+      ? `${c.khachFilter}${c.filterField === 'khoTra' ? ' (Kho)' : ''}`
+      : c.chuhang;
     try {
       const matched = filterRowsForRule(rowsByChuhang.get(c.chuhang) || [], c);
       const rows = [];
@@ -500,21 +546,45 @@ bot.command('preview', async (ctx) => {
         claimedTrips.add(tKey);
         rows.push(r);
       }
+      if (rows.length === 0) {
+        emptyNames.push(shortName);
+        continue;
+      }
       let daGui = 0;
       let sanSang = 0;
       let thieu = 0;
+      const missingConts = [];
       for (const r of rows) {
         if (sent[targetYmd]?.[getRowKey(c, r)]) daGui++;
         else if (isRowComplete(r)) sanSang++;
-        else thieu++;
+        else {
+          thieu++;
+          missingConts.push(String(r.soCont || '').trim() || String(r.khoTra || 'chưa rõ').trim());
+        }
       }
-      const tag = c.filterField === 'khoTra' ? ' (Kho)' : '';
-      out.push(`• ${label}${tag} (${targetYmd}): tổng ${rows.length} | đã gửi ${daGui} | sẵn sàng ${sanSang} | thiếu TT ${thieu}`);
+      if (sanSang > 0 || thieu > 0) {
+        const parts = [`đã gửi ${daGui}/${rows.length}`];
+        if (sanSang > 0) parts.push(`sẵn sàng ${sanSang}`);
+        if (thieu > 0) {
+          const contStr = missingConts.slice(0, 5).join(', ') + (missingConts.length > 5 ? ', ...' : '');
+          parts.push(`thiếu ${thieu} (${contStr})`);
+        }
+        pendingBlocks.push(`• ${shortName}: ${parts.join(' | ')}`);
+      } else {
+        doneTripSum += rows.length;
+        doneBlocks.push(`• ${shortName}: ${daGui}/${rows.length}`);
+      }
     } catch (err) {
-      out.push(`❌ ${label}: ${err.message}`);
+      errorBlocks.push(`• ${shortName}: ${err.message}`);
     }
   }
-  ctx.reply(out.join('\n'));
+
+  const sections = [`📋 XEM TRƯỚC KẾ HOẠCH (${targetYmd})`];
+  if (pendingBlocks.length) sections.push(`⏳ CHƯA GỬI / THIẾU THÔNG TIN:\n${pendingBlocks.join('\n')}`);
+  if (doneBlocks.length) sections.push(`✅ ĐÃ GỬI ĐỦ (${doneBlocks.length} khách · ${doneTripSum} chuyến):\n${doneBlocks.join('\n')}`);
+  if (errorBlocks.length) sections.push(`❌ LỖI:\n${errorBlocks.join('\n')}`);
+  if (emptyNames.length) sections.push(`⚪ Không có chuyến (${emptyNames.length}): ${emptyNames.join(', ')}`);
+  ctx.reply(sections.join('\n\n'));
 });
 
 bot.command('run', async (ctx) => {
