@@ -186,3 +186,28 @@ if (launchRe.test(indexSrc)) {
 }
 fs.writeFileSync(indexPath, indexSrc);
 console.log('[apply] Patched src/index.ts');
+
+// 4. Patch src/telegram/handler.ts (fix sendQrPhoto hang on Node 22/24/26 using native fetch + FormData)
+const tgHandlerPath = path.join(targetDir, 'src', 'telegram', 'handler.ts');
+let tgHandler = fs.readFileSync(tgHandlerPath, 'utf8');
+const qrRe = /await tgQueue\(\(\) => tgBot\.telegram\.sendPhoto\(\s*chatId,\s*\{ source: image, filename: 'zalo-qr\.png' \},\s*options,\s*\)\);/;
+if (qrRe.test(tgHandler)) {
+  const qrRep = `const fd = new FormData();
+  fd.append('chat_id', String(chatId));
+  if (threadId) fd.append('message_thread_id', String(threadId));
+  fd.append('caption', options.caption);
+  fd.append('parse_mode', options.parse_mode);
+  fd.append('reply_markup', JSON.stringify(options.reply_markup));
+  fd.append('photo', new Blob([new Uint8Array(image)], { type: 'image/png' }), 'zalo-qr.png');
+  const base = (config.telegram.localServer || 'https://api.telegram.org').replace(/\\/+$/, '');
+  const r = await fetch(\`\${base}/bot\${config.telegram.token}/sendPhoto\`, {
+    method: 'POST',
+    body: fd,
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!r.ok) throw new Error(\`sendPhoto HTTP \${r.status}: \${await r.text()}\`);`;
+  tgHandler = tgHandler.replace(qrRe, qrRep);
+  fs.writeFileSync(tgHandlerPath, tgHandler);
+  console.log('[apply] Patched src/telegram/handler.ts (native fetch sendQrPhoto)');
+}
+
