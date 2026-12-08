@@ -1,5 +1,42 @@
 import { Markup } from 'telegraf';
 
+const PAGE_SIZE = 8;
+const MGR_PAGE_SIZE = 8;
+const wizardState = new Map();
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+async function fetchFieldOptions(chuhang, fieldName) {
+  const url = `https://track.jaywoodstore.workers.dev/?chuhang=${encodeURIComponent(chuhang)}&refresh=1`;
+  const res = await fetch(url, { cache: 'no-store' });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || 'API error');
+
+  const counts = new Map();
+  for (const r of data.rows || []) {
+    if (String(r.nhapXuat || '').trim().toUpperCase() !== 'N') continue;
+    const val = String(r[fieldName] || '').trim();
+    if (!val) continue;
+    counts.set(val, (counts.get(val) || 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0], 'vi'))
+    .map(([name, count]) => ({ name, count }));
+}
+
+async function fetchZaloGroups(pushUrl) {
+  const res = await fetch(`${pushUrl}/groups`);
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || 'Không lấy được nhóm Zalo');
+  return (data.groups || []).sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'vi'));
+}
+
 export function buildDashboardMessage(cfg, vnParts) {
   const enabledCount = cfg.customers.filter((c) => c.enabled !== false).length;
   const totalCount = cfg.customers.length;
@@ -32,8 +69,11 @@ export function buildDashboardMessage(cfg, vnParts) {
       Markup.button.callback('📅 Quét hôm nay', 'dash_scan_today')
     ],
     [
-      Markup.button.callback('➕ Thêm khách (Kho trả PO)', 'dash_add_kho'),
-      Markup.button.callback('👥 Bật/Tắt khách', 'dash_toggle_list')
+      Markup.button.callback('➕ Thêm Kho trả PO', 'dash_add_kho'),
+      Markup.button.callback('➕ Thêm Khách hàng', 'dash_add_khach')
+    ],
+    [
+      Markup.button.callback('👥 Quản lý / Xóa khách', 'dash_mgr_0')
     ],
     [
       Markup.button.callback('⏹ Dừng lặp 15p', 'dash_stop_loop'),
@@ -42,6 +82,71 @@ export function buildDashboardMessage(cfg, vnParts) {
   ]);
 
   return { text, extra: { parse_mode: 'HTML', ...keyboard } };
+}
+
+function buildOptionsKeyboard(items, page, prefix) {
+  const totalPages = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
+  const safePage = Math.max(0, Math.min(page, totalPages - 1));
+  const slice = items.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
+
+  const rows = slice.map((item, idx) => {
+    const realIdx = safePage * PAGE_SIZE + idx;
+    const label = `${realIdx + 1}. ${item.name} (${item.count})`;
+    return [Markup.button.callback(label.slice(0, 60), `${prefix}_sel_${realIdx}`)];
+  });
+
+  const nav = [];
+  if (safePage > 0) nav.push(Markup.button.callback('◀️ Trước', `${prefix}_p_${safePage - 1}`));
+  if (safePage < totalPages - 1) nav.push(Markup.button.callback('Sau ▶️', `${prefix}_p_${safePage + 1}`));
+  if (nav.length) rows.push(nav);
+  rows.push([Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]);
+
+  return { rows, safePage, totalPages };
+}
+
+function buildGroupsKeyboard(groups, page) {
+  const totalPages = Math.max(1, Math.ceil(groups.length / PAGE_SIZE));
+  const safePage = Math.max(0, Math.min(page, totalPages - 1));
+  const slice = groups.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
+
+  const rows = slice.map((g, idx) => {
+    const realIdx = safePage * PAGE_SIZE + idx;
+    const label = `${realIdx + 1}. ${g.name || g.zaloId}`;
+    return [Markup.button.callback(label.slice(0, 60), `dgrp_sel_${realIdx}`)];
+  });
+
+  const nav = [];
+  if (safePage > 0) nav.push(Markup.button.callback('◀️ Trước', `dgrp_p_${safePage - 1}`));
+  if (safePage < totalPages - 1) nav.push(Markup.button.callback('Sau ▶️', `dgrp_p_${safePage + 1}`));
+  if (nav.length) rows.push(nav);
+  rows.push([Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]);
+
+  return { rows, safePage, totalPages };
+}
+
+function buildManagerKeyboard(cfg, page) {
+  const totalPages = Math.max(1, Math.ceil(cfg.customers.length / MGR_PAGE_SIZE));
+  const safePage = Math.max(0, Math.min(page, totalPages - 1));
+  const slice = cfg.customers.slice(safePage * MGR_PAGE_SIZE, (safePage + 1) * MGR_PAGE_SIZE);
+
+  const rows = slice.map((c, idx) => {
+    const realIdx = safePage * MGR_PAGE_SIZE + idx;
+    const icon = c.enabled === false ? '❌' : '✅';
+    const tag = c.filterField === 'khoTra' ? ' [Kho]' : '';
+    const label = `${icon} ${realIdx + 1}. ${c.khachFilter || c.chuhang}${tag}`;
+    return [
+      Markup.button.callback(label.slice(0, 44), `dmgr_tog_${safePage}_${realIdx}`),
+      Markup.button.callback('🗑 Xóa', `dmgr_ask_${safePage}_${realIdx}`)
+    ];
+  });
+
+  const nav = [];
+  if (safePage > 0) nav.push(Markup.button.callback('◀️ Trước', `dash_mgr_${safePage - 1}`));
+  if (safePage < totalPages - 1) nav.push(Markup.button.callback('Sau ▶️', `dash_mgr_${safePage + 1}`));
+  if (nav.length) rows.push(nav);
+  rows.push([Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]);
+
+  return { rows, safePage, totalPages };
 }
 
 export function registerDashboardActions(bot, deps) {
@@ -54,6 +159,12 @@ export function registerDashboardActions(bot, deps) {
 
   bot.action('dash_refresh', async (ctx) => {
     await ctx.answerCbQuery('Đã làm mới');
+    const { text, extra } = buildDashboardMessage(loadConfig(), getVnNowParts());
+    await ctx.editMessageText(text, extra).catch(() => undefined);
+  });
+
+  bot.action('dash_back_menu', async (ctx) => {
+    await ctx.answerCbQuery();
     const { text, extra } = buildDashboardMessage(loadConfig(), getVnNowParts());
     await ctx.editMessageText(text, extra).catch(() => undefined);
   });
@@ -82,68 +193,212 @@ export function registerDashboardActions(bot, deps) {
     await ctx.reply(`📅 <b>Kết quả quét hôm nay (${todayYmd})</b>\n\n${res.text}`, { parse_mode: 'HTML' });
   });
 
-  bot.action('dash_add_kho', async (ctx) => {
-    await ctx.answerCbQuery();
-    let groupHint = '';
+  async function openPicker(ctx, fieldName) {
+    const uid = String(ctx.from?.id || '');
+    await ctx.answerCbQuery('Đang tải danh sách từ TMS...');
     try {
-      const r = await fetch(`${pushUrl}/groups`);
-      const d = await r.json();
-      if (d.ok && Array.isArray(d.groups) && d.groups.length) {
-        groupHint = '\n\n📋 Một số nhóm Zalo:\n' +
-          d.groups.slice(0, 15).map((g) => `• ${g.name}: <code>${g.zaloId}</code>`).join('\n');
+      const chuhang = 'VSV';
+      const items = await fetchFieldOptions(chuhang, fieldName);
+      if (!items.length) {
+        return ctx.editMessageText(
+          `⚠️ Không tìm thấy dữ liệu ${fieldName === 'khoTra' ? 'Kho trả' : 'Khách hàng'} nào trong 3 ngày tới.`,
+          Markup.inlineKeyboard([[Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]])
+        );
       }
-    } catch {}
-    await ctx.reply(
-      '➕ <b>Thêm nhóm ưu tiên theo Kho trả PO:</b>\n' +
-      'Dùng lệnh:\n<code>/addkho VSV &lt;zaloId&gt; &lt;từ_khóa_kho&gt;</code>\n\n' +
-      'Ví dụ:\n<code>/addkho VSV 3708084055492340286 Cty Sơn Kenny</code>\n\n' +
-      '💡 Xem danh sách kho ngày mai bằng lệnh: <code>/kho VSV</code>' +
-      groupHint,
-      { parse_mode: 'HTML' }
-    );
-  });
-
-  bot.action('dash_toggle_list', async (ctx) => {
-    await ctx.answerCbQuery();
-    const cfg = loadConfig();
-    if (!cfg.customers.length) {
-      return ctx.reply('Chưa có khách hàng nào. Dùng /add hoặc /addkho để thêm.');
+      wizardState.set(uid, { chuhang, fieldName, items, groups: [], selectedName: '' });
+      const prefix = fieldName === 'khoTra' ? 'dkho' : 'dkh';
+      const { rows, safePage, totalPages } = buildOptionsKeyboard(items, 0, prefix);
+      const title = fieldName === 'khoTra' ? '🏭 <b>CHỌN KHO TRẢ (ưu tiên gửi riêng):</b>' : '🏢 <b>CHỌN KHÁCH HÀNG:</b>';
+      await ctx.editMessageText(
+        `${title}\n<i>Trang ${safePage + 1}/${totalPages} · Tổng ${items.length} mục (Hàng Nhập)</i>`,
+        { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
+      ).catch(() => undefined);
+    } catch (err) {
+      await ctx.reply(`❌ Lỗi tải danh sách: ${err.message}`);
     }
-    const buttons = cfg.customers.map((c, idx) => {
-      const icon = c.enabled === false ? '❌' : '✅';
-      const tag = c.filterField === 'khoTra' ? ' [Kho]' : '';
-      const label = `${icon} ${idx + 1}. ${c.khachFilter || c.chuhang}${tag}`;
-      return [Markup.button.callback(label.slice(0, 60), `dash_toggle_${idx}`)];
-    });
-    buttons.push([Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]);
+  }
+
+  bot.action('dash_add_kho', (ctx) => openPicker(ctx, 'khoTra'));
+  bot.action('dash_add_khach', (ctx) => openPicker(ctx, 'khachHang'));
+
+  bot.action(/^(dkho|dkh)_p_(\d+)$/, async (ctx) => {
+    const uid = String(ctx.from?.id || '');
+    const prefix = ctx.match[1];
+    const page = Number(ctx.match[2]);
+    const st = wizardState.get(uid);
+    if (!st?.items?.length) return ctx.answerCbQuery('Phiên đã hết hạn, bấm lại từ /menu');
+    await ctx.answerCbQuery();
+    const { rows, safePage, totalPages } = buildOptionsKeyboard(st.items, page, prefix);
+    const title = st.fieldName === 'khoTra' ? '🏭 <b>CHỌN KHO TRẢ (ưu tiên gửi riêng):</b>' : '🏢 <b>CHỌN KHÁCH HÀNG:</b>';
     await ctx.editMessageText(
-      '👥 <b>Bấm vào từng khách để Bật / Tắt:</b>',
-      { parse_mode: 'HTML', ...Markup.inlineKeyboard(buttons) }
+      `${title}\n<i>Trang ${safePage + 1}/${totalPages} · Tổng ${st.items.length} mục (Hàng Nhập)</i>`,
+      { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
     ).catch(() => undefined);
   });
 
-  bot.action(/^dash_toggle_(\d+)$/, async (ctx) => {
+  bot.action(/^(dkho|dkh)_sel_(\d+)$/, async (ctx) => {
+    const uid = String(ctx.from?.id || '');
+    const idx = Number(ctx.match[2]);
+    const st = wizardState.get(uid);
+    const chosen = st?.items?.[idx];
+    if (!chosen) return ctx.answerCbQuery('Phiên đã hết hạn, bấm lại từ /menu');
+
+    await ctx.answerCbQuery('Đang tải nhóm Zalo...');
+    try {
+      const groups = await fetchZaloGroups(pushUrl);
+      if (!groups.length) {
+        return ctx.editMessageText(
+          '⚠️ Chưa tìm thấy nhóm Zalo nào.',
+          Markup.inlineKeyboard([[Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]])
+        );
+      }
+      st.selectedName = chosen.name;
+      st.groups = groups;
+      const { rows, safePage, totalPages } = buildGroupsKeyboard(groups, 0);
+      const kind = st.fieldName === 'khoTra' ? 'Kho trả' : 'Khách hàng';
+      await ctx.editMessageText(
+        `✅ Đã chọn ${kind}: <b>${escapeHtml(chosen.name)}</b>\n\n💬 <b>CHỌN NHÓM ZALO ĐỂ GÁN:</b>\n<i>Trang ${safePage + 1}/${totalPages}</i>`,
+        { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
+      ).catch(() => undefined);
+    } catch (err) {
+      await ctx.reply(`❌ Lỗi lấy nhóm Zalo: ${err.message}`);
+    }
+  });
+
+  bot.action(/^dgrp_p_(\d+)$/, async (ctx) => {
+    const uid = String(ctx.from?.id || '');
+    const page = Number(ctx.match[1]);
+    const st = wizardState.get(uid);
+    if (!st?.groups?.length) return ctx.answerCbQuery('Phiên đã hết hạn, bấm lại từ /menu');
+    await ctx.answerCbQuery();
+    const { rows, safePage, totalPages } = buildGroupsKeyboard(st.groups, page);
+    const kind = st.fieldName === 'khoTra' ? 'Kho trả' : 'Khách hàng';
+    await ctx.editMessageText(
+      `✅ Đã chọn ${kind}: <b>${escapeHtml(st.selectedName)}</b>\n\n💬 <b>CHỌN NHÓM ZALO ĐỂ GÁN:</b>\n<i>Trang ${safePage + 1}/${totalPages}</i>`,
+      { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
+    ).catch(() => undefined);
+  });
+
+  bot.action(/^dgrp_sel_(\d+)$/, async (ctx) => {
+    const uid = String(ctx.from?.id || '');
     const idx = Number(ctx.match[1]);
+    const st = wizardState.get(uid);
+    const grp = st?.groups?.[idx];
+    if (!st?.selectedName || !grp) return ctx.answerCbQuery('Phiên đã hết hạn, bấm lại từ /menu');
+
+    const cfg = loadConfig();
+    const matchIdx = cfg.customers.findIndex(
+      (c) =>
+        c.chuhang.toUpperCase() === st.chuhang.toUpperCase() &&
+        c.zaloId === grp.zaloId &&
+        (c.filterField || 'khachHang') === st.fieldName &&
+        (c.khachFilter || '').toLowerCase() === st.selectedName.toLowerCase()
+    );
+    const item = {
+      chuhang: st.chuhang,
+      zaloId: grp.zaloId,
+      zaloName: grp.name || grp.zaloId,
+      khachFilter: st.selectedName,
+      ...(st.fieldName === 'khoTra' ? { filterField: 'khoTra' } : {}),
+      enabled: true
+    };
+    if (matchIdx >= 0) cfg.customers[matchIdx] = item;
+    else cfg.customers.push(item);
+    saveConfig(cfg);
+
+    await ctx.answerCbQuery('Đã lưu thành công!');
+    const tag = st.fieldName === 'khoTra' ? ' [Kho trả - Ưu tiên]' : ' [Khách hàng]';
+    const addMoreBtn = st.fieldName === 'khoTra'
+      ? Markup.button.callback('➕ Thêm Kho trả khác', 'dash_add_kho')
+      : Markup.button.callback('➕ Thêm Khách khác', 'dash_add_khach');
+
+    await ctx.editMessageText(
+      `🎉 <b>ĐÃ GÁN THÀNH CÔNG!</b>\n\n` +
+      `• Mục: <b>${escapeHtml(st.selectedName)}</b>${tag}\n` +
+      `• Nhóm Zalo: <b>${escapeHtml(item.zaloName)}</b>\n` +
+      `• Zalo ID: <code>${item.zaloId}</code>`,
+      {
+        parse_mode: 'HTML',
+        ...Markup.inlineKeyboard([
+          [addMoreBtn],
+          [Markup.button.callback('👥 Quản lý / Xóa khách', 'dash_mgr_0')],
+          [Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]
+        ])
+      }
+    ).catch(() => undefined);
+  });
+
+  bot.action(/^dash_mgr_(\d+)$/, async (ctx) => {
+    const page = Number(ctx.match[1]);
+    await ctx.answerCbQuery();
+    const cfg = loadConfig();
+    if (!cfg.customers.length) {
+      return ctx.editMessageText(
+        'Chưa có khách hàng / kho nào.',
+        Markup.inlineKeyboard([[Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]])
+      ).catch(() => undefined);
+    }
+    const { rows, safePage, totalPages } = buildManagerKeyboard(cfg, page);
+    await ctx.editMessageText(
+      `👥 <b>QUẢN LÝ KHÁCH HÀNG / KHO</b> (Trang ${safePage + 1}/${totalPages})\n<i>Bấm tên để Bật/Tắt · Bấm 🗑 để Xóa</i>`,
+      { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
+    ).catch(() => undefined);
+  });
+
+  bot.action(/^dmgr_tog_(\d+)_(\d+)$/, async (ctx) => {
+    const page = Number(ctx.match[1]);
+    const idx = Number(ctx.match[2]);
     const cfg = loadConfig();
     const item = cfg.customers[idx];
     if (!item) return ctx.answerCbQuery('Không tìm thấy');
     item.enabled = item.enabled === false;
     saveConfig(cfg);
     await ctx.answerCbQuery(item.enabled ? 'Đã bật' : 'Đã tắt');
-
-    const buttons = cfg.customers.map((c, i) => {
-      const icon = c.enabled === false ? '❌' : '✅';
-      const tag = c.filterField === 'khoTra' ? ' [Kho]' : '';
-      const label = `${icon} ${i + 1}. ${c.khachFilter || c.chuhang}${tag}`;
-      return [Markup.button.callback(label.slice(0, 60), `dash_toggle_${i}`)];
-    });
-    buttons.push([Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]);
-    await ctx.editMessageReplyMarkup(Markup.inlineKeyboard(buttons).reply_markup).catch(() => undefined);
+    const { rows } = buildManagerKeyboard(cfg, page);
+    await ctx.editMessageReplyMarkup(Markup.inlineKeyboard(rows).reply_markup).catch(() => undefined);
   });
 
-  bot.action('dash_back_menu', async (ctx) => {
+  bot.action(/^dmgr_ask_(\d+)_(\d+)$/, async (ctx) => {
+    const page = Number(ctx.match[1]);
+    const idx = Number(ctx.match[2]);
+    const cfg = loadConfig();
+    const item = cfg.customers[idx];
+    if (!item) return ctx.answerCbQuery('Không tìm thấy');
     await ctx.answerCbQuery();
-    const { text, extra } = buildDashboardMessage(loadConfig(), getVnNowParts());
-    await ctx.editMessageText(text, extra).catch(() => undefined);
+    const tag = item.filterField === 'khoTra' ? ' [Kho]' : '';
+    await ctx.editMessageText(
+      `⚠️ <b>Xác nhận xóa mục #${idx + 1}?</b>\n\n` +
+      `• <b>${escapeHtml(item.khachFilter || item.chuhang)}${tag}</b>\n` +
+      `• Nhóm Zalo: ${escapeHtml(item.zaloName || item.zaloId)}`,
+      {
+        parse_mode: 'HTML',
+        ...Markup.inlineKeyboard([
+          [
+            Markup.button.callback('✅ Xác nhận xóa', `dmgr_del_${page}_${idx}`),
+            Markup.button.callback('❌ Hủy', `dash_mgr_${page}`)
+          ]
+        ])
+      }
+    ).catch(() => undefined);
+  });
+
+  bot.action(/^dmgr_del_(\d+)_(\d+)$/, async (ctx) => {
+    const page = Number(ctx.match[1]);
+    const idx = Number(ctx.match[2]);
+    const cfg = loadConfig();
+    const removed = cfg.customers.splice(idx, 1)[0];
+    saveConfig(cfg);
+    await ctx.answerCbQuery(removed ? `Đã xóa ${removed.khachFilter || removed.chuhang}` : 'Đã xóa');
+    if (!cfg.customers.length) {
+      return ctx.editMessageText(
+        '🗑 Đã xóa hết. Chưa có khách hàng / kho nào.',
+        Markup.inlineKeyboard([[Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]])
+      ).catch(() => undefined);
+    }
+    const { rows, safePage, totalPages } = buildManagerKeyboard(cfg, page);
+    await ctx.editMessageText(
+      `👥 <b>QUẢN LÝ KHÁCH HÀNG / KHO</b> (Trang ${safePage + 1}/${totalPages})\n<i>Bấm tên để Bật/Tắt · Bấm 🗑 để Xóa</i>`,
+      { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
+    ).catch(() => undefined);
   });
 }
