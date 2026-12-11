@@ -173,18 +173,83 @@ function getXuatTripKey(row) {
   ].join('|');
 }
 
+function getXuatSnapshot(row) {
+  return {
+    bienSoXe: String(row.bienSoXe || '').trim(),
+    tenTaiXe: String(row.tenTaiXe || '').trim(),
+    soDienThoai: String(row.soDienThoai || '').trim(),
+    soCont: String(row.soCont || '').trim(),
+    soSeal: String(row.soSeal || '').trim(),
+    cccd: String(row.cccd || '').trim(),
+    gplx: String(row.gplx || '').trim(),
+    noiCapRong: row.noiLayCont || row.loaiCont ? formatEmptyPickup(row) : '',
+    khoTra: String(row.khoTra || '').trim(),
+    diaChi: String(row.diaChi || '').trim()
+  };
+}
+
 function getXuatDriverSig(row) {
+  const s = getXuatSnapshot(row);
   return [
-    row.bienSoXe,
-    row.tenTaiXe,
-    row.soDienThoai,
-    row.soCont,
-    row.soSeal,
-    row.cccd,
-    row.gplx
-  ]
-    .map((v) => String(v || '').trim())
-    .join('|');
+    s.bienSoXe,
+    s.tenTaiXe,
+    s.soDienThoai,
+    s.soCont,
+    s.soSeal,
+    s.cccd,
+    s.gplx,
+    s.noiCapRong,
+    s.khoTra,
+    s.diaChi
+  ].join('|');
+}
+
+function getPrevXuatSnapshot(prev) {
+  if (prev?.fields) return prev.fields;
+  const parts = String(prev?.sig || '').split('|');
+  return {
+    bienSoXe: parts[0] ?? '',
+    tenTaiXe: parts[1] ?? '',
+    soDienThoai: parts[2] ?? '',
+    soCont: parts[3] ?? '',
+    soSeal: parts[4] ?? '',
+    cccd: parts[5] ?? '',
+    gplx: parts[6] ?? '',
+    noiCapRong: parts.length > 7 ? parts[7] : undefined,
+    khoTra: parts.length > 8 ? parts[8] : undefined,
+    diaChi: parts.length > 9 ? parts[9] : undefined
+  };
+}
+
+function buildXuatChangeLabels(prev, row) {
+  const oldSnap = getPrevXuatSnapshot(prev);
+  const curSnap = getXuatSnapshot(row);
+  const labels = [];
+  if (
+    oldSnap.bienSoXe !== curSnap.bienSoXe ||
+    oldSnap.tenTaiXe !== curSnap.tenTaiXe ||
+    oldSnap.soDienThoai !== curSnap.soDienThoai ||
+    oldSnap.cccd !== curSnap.cccd ||
+    oldSnap.gplx !== curSnap.gplx
+  ) {
+    labels.push('CẬP NHẬT THÔNG TIN TÀI XẾ');
+  }
+  if (oldSnap.soCont !== curSnap.soCont) {
+    labels.push('CẬP NHẬT SỐ CONT');
+  }
+  if (oldSnap.soSeal !== curSnap.soSeal) {
+    labels.push('CẬP NHẬT SỐ SEAL');
+  }
+  if (oldSnap.noiCapRong !== undefined && oldSnap.noiCapRong !== curSnap.noiCapRong) {
+    labels.push('CẬP NHẬT NƠI LẤY RỖNG');
+  }
+  if (
+    (oldSnap.khoTra !== undefined && oldSnap.khoTra !== curSnap.khoTra) ||
+    (oldSnap.diaChi !== undefined && oldSnap.diaChi !== curSnap.diaChi)
+  ) {
+    labels.push('CẬP NHẬT KHO / ĐỊA CHỈ');
+  }
+  return labels;
 }
 
 async function fetchXuatRows(targetDates, loaiContFilter = "20'") {
@@ -390,7 +455,7 @@ async function runForCustomers(targetKey = null, forcedTargetYmd = null) {
                 });
               } catch {}
             }
-            prefix = '🔄 CẬP NHẬT THAY ĐỔI TÀI XẾ:\n';
+            prefix = '🔄 CẬP NHẬT THÔNG TIN TÀI XẾ:\n';
           }
 
           const text = prefix + formatRow(row);
@@ -541,6 +606,7 @@ async function runXuatForCustomers(targetKey = null, forcedDates = null) {
         let alreadySent = 0;
         let missingInfo = 0;
         const missingItems = [];
+        const updateNotes = [];
 
         for (const row of rows) {
           const d = String(row.ngayTraHang || '').trim();
@@ -548,7 +614,8 @@ async function runXuatForCustomers(targetKey = null, forcedDates = null) {
           const driverSig = getXuatDriverSig(row);
           const prev = sent[d]?.[rKey];
 
-          if (prev && prev.sig === driverSig) {
+          const changeLabels = prev ? buildXuatChangeLabels(prev, row) : [];
+          if (prev && changeLabels.length === 0) {
             alreadySent++;
             continue;
           }
@@ -560,7 +627,7 @@ async function runXuatForCustomers(targetKey = null, forcedDates = null) {
           }
 
           let prefix = '';
-          if (prev && prev.sig !== driverSig) {
+          if (prev && changeLabels.length > 0) {
             if (prev.msgId != null) {
               try {
                 await fetch(`${PUSH_URL}/recall`, {
@@ -576,7 +643,9 @@ async function runXuatForCustomers(targetKey = null, forcedDates = null) {
                 });
               } catch {}
             }
-            prefix = '🔄 CẬP NHẬT THAY ĐỔI THÔNG TIN ĐÓNG HÀNG:\n';
+            const note = changeLabels.join(' / ');
+            prefix = `🔄 ${note}:\n`;
+            updateNotes.push(`${row.soCont || row.idPo}: ${note}`);
           }
 
           const text = prefix + formatXuatRow(row);
@@ -592,6 +661,7 @@ async function runXuatForCustomers(targetKey = null, forcedDates = null) {
           if (!sent[d]) sent[d] = {};
           sent[d][rKey] = {
             sig: driverSig,
+            fields: getXuatSnapshot(row),
             msgId: j.msgId ?? null,
             cliMsgId: j.cliMsgId ?? 0,
             updatedAt: Date.now()
@@ -613,7 +683,11 @@ async function runXuatForCustomers(targetKey = null, forcedDates = null) {
           const parts = [];
           if (newlySent > 0) parts.push(`<b>+${newlySent}</b> mới`);
           if (updatedSent > 0) parts.push(`🔄 <b>${updatedSent}</b> cập nhật`);
-          changedBlocks.push(`• <b>${safeName}</b> — ${parts.join(' · ')} (<code>${totalSentNow}/${rows.length}</code>)`);
+          let line = `• <b>${safeName}</b> — ${parts.join(' · ')} (<code>${totalSentNow}/${rows.length}</code>)`;
+          if (updateNotes.length) {
+            line += `\n  └ <i>${escapeHtml(updateNotes.slice(0, 4).join('; '))}</i>`;
+          }
+          changedBlocks.push(line);
         }
 
         if (missingInfo > 0) {
