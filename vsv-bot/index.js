@@ -204,7 +204,6 @@ function getXuatDriverSig(row) {
     s.soSeal,
     s.cccd,
     s.gplx,
-    s.noiCapRong,
     s.khoTra,
     s.diaChi
   ].join('|');
@@ -245,9 +244,6 @@ function buildXuatChangeLabels(prev, row) {
   }
   if (oldSnap.soSeal !== curSnap.soSeal) {
     labels.push('CẬP NHẬT SỐ SEAL');
-  }
-  if (oldSnap.noiCapRong !== undefined && oldSnap.noiCapRong !== curSnap.noiCapRong) {
-    labels.push('CẬP NHẬT NƠI LẤY RỖNG');
   }
   if (
     (oldSnap.khoTra !== undefined && oldSnap.khoTra !== curSnap.khoTra) ||
