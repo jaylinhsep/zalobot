@@ -539,6 +539,62 @@ process.on('unhandledRejection', (err) => console.error('[vsv-bot] UnhandledReje
 
 let isXuatRunning = false;
 
+function formatXuatRuleShortName(c) {
+  if (!c.khachFilter) {
+    return c.chuhang && c.chuhang !== 'ALL' ? c.chuhang : 'Tất cả';
+  }
+  const ownerTag = c.chuhang && c.chuhang !== 'ALL' ? `[${c.chuhang}] ` : '';
+  return `${ownerTag}${c.khachFilter}${c.filterField === 'khoTra' ? ' (Kho)' : ''}`;
+}
+
+function buildXuatDaySection(dayYmd, dayStats, vnParts, isPreview = false) {
+  const dayIcon = dayYmd === vnParts.todayYmd ? '📅' : dayYmd === vnParts.tomorrowYmd ? '📆' : '🗓';
+  const dayLabel = dayYmd === vnParts.todayYmd ? 'HÔM NAY' : dayYmd === vnParts.tomorrowYmd ? 'NGÀY MAI' : 'NGÀY';
+  const dmy = formatYmdToDmy(dayYmd);
+
+  const statusBadge =
+    dayStats.missing > 0 || dayStats.ready > 0
+      ? ` · thiếu <b>${dayStats.missing + dayStats.ready}</b>`
+      : dayStats.total > 0
+        ? ' ✅'
+        : '';
+
+  const lines = [
+    `${dayIcon} <b>${dayLabel} — ${dmy}</b> (<code>${dayStats.sent}/${dayStats.total}</code>${statusBadge})`
+  ];
+
+  const quoteLines = [];
+  if (dayStats.changedLines.length) {
+    quoteLines.push(`🆕 <b>Vừa gửi / cập nhật:</b>`);
+    quoteLines.push(...dayStats.changedLines);
+  }
+  if (dayStats.pendingLines.length) {
+    if (quoteLines.length) quoteLines.push('');
+    const title = isPreview ? '⏳ <b>Chờ gửi / Thiếu ĐK:</b>' : '⏳ <b>Còn thiếu 5 yếu tố:</b>';
+    quoteLines.push(title);
+    quoteLines.push(...dayStats.pendingLines);
+  }
+  if (dayStats.errorLines.length) {
+    if (quoteLines.length) quoteLines.push('');
+    quoteLines.push(`❌ <b>Lỗi:</b>`);
+    quoteLines.push(...dayStats.errorLines);
+  }
+
+  if (quoteLines.length) {
+    const tag = quoteLines.length > 10 ? 'blockquote expandable' : 'blockquote';
+    lines.push(`<${tag}>${quoteLines.join('\n')}</${tag.split(' ')[0]}>`);
+  }
+
+  if (dayStats.doneChips.length) {
+    lines.push(`✅ <i>Đủ (${dayStats.doneChips.length}): ${dayStats.doneChips.join(', ')}</i>`);
+  }
+  if (dayStats.emptyChips.length) {
+    lines.push(`⚪ <i>0 chuyến (${dayStats.emptyChips.length}): ${dayStats.emptyChips.join(', ')}</i>`);
+  }
+
+  return lines.join('\n');
+}
+
 async function runXuatForCustomers(targetKey = null, forcedDates = null) {
   if (isXuatRunning) {
     return { text: '⏳ Luồng Hàng Xuất đang chạy, vui lòng đợi...', hasChanges: false, pendingTotal: -1 };
@@ -547,7 +603,8 @@ async function runXuatForCustomers(targetKey = null, forcedDates = null) {
   try {
     const cfg = loadConfig();
     const sent = loadSent();
-    const { todayYmd, tomorrowYmd } = getVnNowParts();
+    const vnParts = getVnNowParts();
+    const { todayYmd, tomorrowYmd } = vnParts;
     const targetDates = Array.isArray(forcedDates) && forcedDates.length ? forcedDates : [todayYmd, tomorrowYmd];
     for (const d of targetDates) {
       if (!sent[d]) sent[d] = {};
@@ -567,166 +624,169 @@ async function runXuatForCustomers(targetKey = null, forcedDates = null) {
       return { text: '⚠️ Chưa có cấu hình Hàng Xuất (X) nào.', hasChanges: false, pendingTotal: 0 };
     }
 
-    const allXuatRows = await fetchXuatRows(targetDates, cfg.xuatLoaiCont || "20'");
-    const claimedTrips = new Set();
-    const missingBlocks = [];
-    const changedBlocks = [];
-    const doneBlocks = [];
-    const emptyNames = [];
-    const errorBlocks = [];
+    const allXuatRows = await fetchXuatRows(targetDates, cfg.xuatLoaiCont || "20' + 40'VS");
+    const dayStatsMap = new Map();
+    for (const d of targetDates) {
+      dayStatsMap.set(d, {
+        total: 0,
+        sent: 0,
+        ready: 0,
+        missing: 0,
+        changedLines: [],
+        pendingLines: [],
+        doneChips: [],
+        emptyChips: [],
+        errorLines: []
+      });
+    }
+
     let pendingTotal = 0;
-    let totalTripsAll = 0;
-    let totalSentAll = 0;
-    let totalMissingTrips = 0;
-    let doneTripSum = 0;
     let totalChanges = 0;
+    let grandTotal = 0;
+    let grandSent = 0;
+    let grandMissing = 0;
 
-    for (const c of enabledAll) {
-      const ownerTag = c.chuhang && c.chuhang !== 'ALL' ? `[${c.chuhang}] ` : '';
-      const shortName = `${ownerTag}${c.khachFilter || 'Tất cả'}${c.filterField === 'khoTra' ? ' (Kho)' : ''}`;
-      const safeName = escapeHtml(shortName);
+    for (const d of targetDates) {
+      const ds = dayStatsMap.get(d);
+      const dayAllRows = allXuatRows.filter((r) => String(r.ngayTraHang || '').trim() === d);
+      const claimedTrips = new Set();
 
-      const matched = filterXuatRowsForRule(allXuatRows, c);
-      const rows = [];
-      for (const row of matched) {
-        const tKey = `${row.ngayTraHang}|${getXuatTripKey(row)}`;
-        if (claimedTrips.has(tKey)) continue;
-        claimedTrips.add(tKey);
-        rows.push(row);
-      }
-
-      if (!matchTarget(c)) continue;
-
-      try {
-        if (rows.length === 0) {
-          emptyNames.push(`• ${safeName}`);
-          continue;
+      for (const c of enabledAll) {
+        const safeName = escapeHtml(formatXuatRuleShortName(c));
+        const matched = filterXuatRowsForRule(dayAllRows, c);
+        const rows = [];
+        for (const row of matched) {
+          const tKey = getXuatTripKey(row);
+          if (claimedTrips.has(tKey)) continue;
+          claimedTrips.add(tKey);
+          rows.push(row);
         }
 
-        let newlySent = 0;
-        let updatedSent = 0;
-        let alreadySent = 0;
-        let missingInfo = 0;
-        const missingItems = [];
-        const updateNotes = [];
+        if (!matchTarget(c)) continue;
 
-        for (const row of rows) {
-          const d = String(row.ngayTraHang || '').trim();
-          const rKey = `X|${c.zaloId}|${getXuatTripKey(row)}`;
-          const driverSig = getXuatDriverSig(row);
-          const prev = sent[d]?.[rKey];
-
-          const changeLabels = prev ? buildXuatChangeLabels(prev, row) : [];
-          if (prev && changeLabels.length === 0) {
-            alreadySent++;
-            continue;
-          }
-          if (!isXuatRowComplete(row)) {
-            missingInfo++;
-            const lbl = String(row.soCont || '').trim() || `PO:${row.idPo || '?'}`;
-            missingItems.push(`${lbl} (${d.slice(5)})`);
+        try {
+          if (rows.length === 0) {
+            ds.emptyChips.push(safeName);
             continue;
           }
 
-          let prefix = '';
-          if (prev && changeLabels.length > 0) {
-            if (prev.msgId != null) {
-              try {
-                await fetch(`${PUSH_URL}/recall`, {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  signal: AbortSignal.timeout(15000),
-                  body: JSON.stringify({
-                    zaloId: c.zaloId,
-                    type: 1,
-                    msgId: prev.msgId,
-                    cliMsgId: prev.cliMsgId || 0
-                  })
-                });
-              } catch {}
+          let newlySent = 0;
+          let updatedSent = 0;
+          let alreadySent = 0;
+          let missingInfo = 0;
+          const missingItems = [];
+          const updateNotes = [];
+
+          for (const row of rows) {
+            const rKey = `X|${c.zaloId}|${getXuatTripKey(row)}`;
+            const driverSig = getXuatDriverSig(row);
+            const prev = sent[d]?.[rKey];
+
+            const changeLabels = prev ? buildXuatChangeLabels(prev, row) : [];
+            if (prev && changeLabels.length === 0) {
+              alreadySent++;
+              continue;
             }
-            const note = changeLabels.join(' / ');
-            prefix = `🔄 ${note}:\n`;
-            updateNotes.push(`${row.soCont || row.idPo}: ${note}`);
+            if (!isXuatRowComplete(row)) {
+              missingInfo++;
+              const lbl = String(row.soCont || '').trim() || `PO:${row.idPo || '?'}`;
+              missingItems.push(lbl);
+              continue;
+            }
+
+            let prefix = '';
+            if (prev && changeLabels.length > 0) {
+              if (prev.msgId != null) {
+                try {
+                  await fetch(`${PUSH_URL}/recall`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    signal: AbortSignal.timeout(15000),
+                    body: JSON.stringify({
+                      zaloId: c.zaloId,
+                      type: 1,
+                      msgId: prev.msgId,
+                      cliMsgId: prev.cliMsgId || 0
+                    })
+                  });
+                } catch {}
+              }
+              const note = changeLabels.join(' / ');
+              prefix = `🔄 ${note}:\n`;
+              updateNotes.push(`${row.soCont || row.idPo}: ${note}`);
+            }
+
+            const text = prefix + formatXuatRow(row);
+            const r = await fetch(`${PUSH_URL}/send`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: AbortSignal.timeout(20000),
+              body: JSON.stringify({ zaloId: c.zaloId, type: 1, text })
+            });
+            const j = await r.json();
+            if (!j.ok) throw new Error(j.error || 'Push failed');
+
+            if (!sent[d]) sent[d] = {};
+            sent[d][rKey] = {
+              sig: driverSig,
+              fields: getXuatSnapshot(row),
+              msgId: j.msgId ?? null,
+              cliMsgId: j.cliMsgId ?? 0,
+              updatedAt: Date.now()
+            };
+            saveSent(sent);
+
+            if (prev) updatedSent++;
+            else newlySent++;
+            await new Promise((res) => setTimeout(res, cfg.delayMs || 1500));
           }
 
-          const text = prefix + formatXuatRow(row);
-          const r = await fetch(`${PUSH_URL}/send`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: AbortSignal.timeout(20000),
-            body: JSON.stringify({ zaloId: c.zaloId, type: 1, text })
-          });
-          const j = await r.json();
-          if (!j.ok) throw new Error(j.error || 'Push failed');
+          const totalSentNow = alreadySent + newlySent + updatedSent;
+          ds.total += rows.length;
+          ds.sent += totalSentNow;
+          ds.missing += missingInfo;
+          grandTotal += rows.length;
+          grandSent += totalSentNow;
+          grandMissing += missingInfo;
+          totalChanges += newlySent + updatedSent;
+          pendingTotal += missingInfo;
 
-          if (!sent[d]) sent[d] = {};
-          sent[d][rKey] = {
-            sig: driverSig,
-            fields: getXuatSnapshot(row),
-            msgId: j.msgId ?? null,
-            cliMsgId: j.cliMsgId ?? 0,
-            updatedAt: Date.now()
-          };
-          saveSent(sent);
-
-          if (prev) updatedSent++;
-          else newlySent++;
-          await new Promise((res) => setTimeout(res, cfg.delayMs || 1500));
-        }
-
-        const totalSentNow = alreadySent + newlySent + updatedSent;
-        totalTripsAll += rows.length;
-        totalSentAll += totalSentNow;
-        totalChanges += newlySent + updatedSent;
-        pendingTotal += missingInfo;
-
-        if (newlySent > 0 || updatedSent > 0) {
-          const parts = [];
-          if (newlySent > 0) parts.push(`<b>+${newlySent}</b> mới`);
-          if (updatedSent > 0) parts.push(`🔄 <b>${updatedSent}</b> cập nhật`);
-          let line = `• <b>${safeName}</b> — ${parts.join(' · ')} (<code>${totalSentNow}/${rows.length}</code>)`;
-          if (updateNotes.length) {
-            line += `\n  └ <i>${escapeHtml(updateNotes.slice(0, 4).join('; '))}</i>`;
+          if (newlySent > 0 || updatedSent > 0) {
+            const parts = [];
+            if (newlySent > 0) parts.push(`<b>+${newlySent}</b> mới`);
+            if (updatedSent > 0) parts.push(`🔄 <b>${updatedSent}</b> cập nhật`);
+            let line = `• <b>${safeName}</b> — ${parts.join(' · ')} (<code>${totalSentNow}/${rows.length}</code>)`;
+            if (updateNotes.length) {
+              line += `\n  └ <i>${escapeHtml(updateNotes.slice(0, 3).join('; '))}</i>`;
+            }
+            ds.changedLines.push(line);
           }
-          changedBlocks.push(line);
-        }
 
-        if (missingInfo > 0) {
-          totalMissingTrips += missingInfo;
-          const badges = missingItems.slice(0, 6).map((x) => `<code>${escapeHtml(x)}</code>`).join(', ');
-          const extra = missingItems.length > 6 ? ` <i>(+${missingItems.length - 6})</i>` : '';
-          missingBlocks.push(`• <b>${safeName}</b> — <code>${totalSentNow}/${rows.length}</code> (thiếu <b>${missingInfo}</b>)\n  └ ${badges}${extra}`);
-        } else {
-          doneTripSum += rows.length;
-          doneBlocks.push(`• <b>${safeName}</b> — <code>${totalSentNow}/${rows.length}</code>`);
+          if (missingInfo > 0) {
+            const maxShow = 4;
+            const badges = missingItems.slice(0, maxShow).map((x) => `<code>${escapeHtml(x)}</code>`).join(', ');
+            const extra = missingItems.length > maxShow ? ` <i>(+${missingItems.length - maxShow})</i>` : '';
+            ds.pendingLines.push(`• <b>${safeName}</b> — <code>${totalSentNow}/${rows.length}</code> (thiếu <b>${missingInfo}</b>)\n  └ ${badges}${extra}`);
+          } else {
+            ds.doneChips.push(`${safeName} (<code>${totalSentNow}/${rows.length}</code>)`);
+          }
+        } catch (err) {
+          pendingTotal++;
+          ds.errorLines.push(`• <b>${safeName}</b>: <code>${escapeHtml(err.message)}</code>`);
         }
-      } catch (err) {
-        pendingTotal++;
-        errorBlocks.push(`• <b>${safeName}</b>: <code>${escapeHtml(err.message)}</code>`);
       }
     }
 
-    const sections = [
-      `📤 <b>HÀNG XUẤT (${targetDates.join(' & ')} · Cont ${escapeHtml(cfg.xuatLoaiCont || "20'")})</b>\n<i>Tổng: <b>${totalTripsAll}</b> · Đã gửi: <b>${totalSentAll}</b> · Thiếu ĐK: <b>${totalMissingTrips}</b></i>`
-    ];
-    if (changedBlocks.length) {
-      sections.push(`🆕 <b>VỪA GỬI / CẬP NHẬT LƯỢT NÀY</b>\n<blockquote>${changedBlocks.join('\n')}</blockquote>`);
-    }
-    if (missingBlocks.length) {
-      sections.push(`⏳ <b>CHỜ ĐỦ 5 YẾU TỐ (${missingBlocks.length} khách · ${totalMissingTrips} chuyến)</b>\n<blockquote>${missingBlocks.join('\n')}</blockquote>`);
-    }
-    if (doneBlocks.length) {
-      sections.push(`✅ <b>ĐÃ GỬI ĐỦ (${doneBlocks.length} khách · ${doneTripSum} chuyến)</b>\n<blockquote expandable>${doneBlocks.join('\n')}</blockquote>`);
-    }
-    if (errorBlocks.length) {
-      sections.push(`❌ <b>LỖI (${errorBlocks.length})</b>\n<blockquote>${errorBlocks.join('\n')}</blockquote>`);
-    }
-    if (emptyNames.length) {
-      sections.push(`⚪ <b>KHÔNG CÓ CHUYẾN (${emptyNames.length} khách)</b>\n<blockquote expandable>${emptyNames.join('\n')}</blockquote>`);
-    }
+    const header =
+      `📤 <b>HÀNG XUẤT · Cont ${escapeHtml(cfg.xuatLoaiCont || "20' + 40'VS")}</b>\n` +
+      `<i>Tổng: <b>${grandSent}/${grandTotal}</b> đã gửi · Còn thiếu: <b>${grandMissing}</b></i>`;
 
-    return { text: sections.join('\n\n'), hasChanges: totalChanges > 0, pendingTotal };
+    const daySections = targetDates.map((d) => buildXuatDaySection(d, dayStatsMap.get(d), vnParts, false));
+    return {
+      text: [header, ...daySections].join('\n\n'),
+      hasChanges: totalChanges > 0,
+      pendingTotal
+    };
   } finally {
     isXuatRunning = false;
   }
@@ -1033,85 +1093,99 @@ bot.command('run', async (ctx) => {
 bot.command('previewx', async (ctx) => {
   const args = ctx.message.text.trim().split(/\s+/).slice(1);
   const { dateYmd } = parseDateArg(args[0]);
-  const { todayYmd, tomorrowYmd } = getVnNowParts();
-  const targetDates = dateYmd ? [dateYmd] : [todayYmd, tomorrowYmd];
+  const vnParts = getVnNowParts();
+  const targetDates = dateYmd ? [dateYmd] : [vnParts.todayYmd, vnParts.tomorrowYmd];
   const cfg = loadConfig();
   const sent = loadSent();
   const enabledAll = cfg.customers
     .filter((c) => c.enabled !== false && c.nhapXuat === 'X')
     .sort((a, b) => getRulePriority(a) - getRulePriority(b));
   if (!enabledAll.length) {
-    return ctx.reply('Chưa có cấu hình Hàng Xuất (X) nào. Mở /menu → ➕ Thêm Xuất để thêm.');
+    return ctx.reply('Chưa có cấu hình Hàng Xuất (X) nào. Mở /menu → ➕ Xuất: Thêm Kho/Khách để thêm.');
   }
 
   try {
-    const allXuatRows = await fetchXuatRows(targetDates, cfg.xuatLoaiCont || "20'");
-    const claimedTrips = new Set();
-    const pendingBlocks = [];
-    const doneBlocks = [];
-    const emptyNames = [];
-    let totalTrips = 0;
-    let totalSent = 0;
-    let totalReady = 0;
-    let totalMissing = 0;
-    let doneTripSum = 0;
+    const allXuatRows = await fetchXuatRows(targetDates, cfg.xuatLoaiCont || "20' + 40'VS");
+    let grandTotal = 0;
+    let grandSent = 0;
+    let grandReady = 0;
+    let grandMissing = 0;
+    const daySections = [];
 
-    for (const c of enabledAll) {
-      const ownerTag = c.chuhang && c.chuhang !== 'ALL' ? `[${c.chuhang}] ` : '';
-      const safeName = escapeHtml(`${ownerTag}${c.khachFilter || 'Tất cả'}${c.filterField === 'khoTra' ? ' (Kho)' : ''}`);
-      const matched = filterXuatRowsForRule(allXuatRows, c);
-      const rows = [];
-      for (const r of matched) {
-        const tKey = `${r.ngayTraHang}|${getXuatTripKey(r)}`;
-        if (claimedTrips.has(tKey)) continue;
-        claimedTrips.add(tKey);
-        rows.push(r);
-      }
-      if (!rows.length) {
-        emptyNames.push(`• ${safeName}`);
-        continue;
-      }
-      let daGui = 0, sanSang = 0, thieu = 0;
-      const missingItems = [];
-      for (const r of rows) {
-        const d = String(r.ngayTraHang || '').trim();
-        const rKey = `X|${c.zaloId}|${getXuatTripKey(r)}`;
-        if (sent[d]?.[rKey]) daGui++;
-        else if (isXuatRowComplete(r)) sanSang++;
-        else {
-          thieu++;
-          missingItems.push(`${String(r.soCont || '').trim() || `PO:${r.idPo || '?'}`} (${d.slice(5)})`);
+    for (const d of targetDates) {
+      const ds = {
+        total: 0,
+        sent: 0,
+        ready: 0,
+        missing: 0,
+        changedLines: [],
+        pendingLines: [],
+        doneChips: [],
+        emptyChips: [],
+        errorLines: []
+      };
+      const dayAllRows = allXuatRows.filter((r) => String(r.ngayTraHang || '').trim() === d);
+      const claimedTrips = new Set();
+
+      for (const c of enabledAll) {
+        const safeName = escapeHtml(formatXuatRuleShortName(c));
+        const matched = filterXuatRowsForRule(dayAllRows, c);
+        const rows = [];
+        for (const r of matched) {
+          const tKey = getXuatTripKey(r);
+          if (claimedTrips.has(tKey)) continue;
+          claimedTrips.add(tKey);
+          rows.push(r);
+        }
+        if (!rows.length) {
+          ds.emptyChips.push(safeName);
+          continue;
+        }
+
+        let daGui = 0, sanSang = 0, thieu = 0;
+        const missingItems = [];
+        for (const r of rows) {
+          const rKey = `X|${c.zaloId}|${getXuatTripKey(r)}`;
+          if (sent[d]?.[rKey]) daGui++;
+          else if (isXuatRowComplete(r)) sanSang++;
+          else {
+            thieu++;
+            missingItems.push(String(r.soCont || '').trim() || `PO:${r.idPo || '?'}`);
+          }
+        }
+        ds.total += rows.length;
+        ds.sent += daGui;
+        ds.ready += sanSang;
+        ds.missing += thieu;
+        grandTotal += rows.length;
+        grandSent += daGui;
+        grandReady += sanSang;
+        grandMissing += thieu;
+
+        if (sanSang > 0 || thieu > 0) {
+          const badges = [];
+          if (sanSang > 0) badges.push(`sẵn sàng <b>${sanSang}</b>`);
+          if (thieu > 0) badges.push(`thiếu <b>${thieu}</b>`);
+          let line = `• <b>${safeName}</b> — <code>${daGui}/${rows.length}</code> (${badges.join(' · ')})`;
+          if (missingItems.length) {
+            const maxShow = 4;
+            const contBadges = missingItems.slice(0, maxShow).map((x) => `<code>${escapeHtml(x)}</code>`).join(', ');
+            const extra = missingItems.length > maxShow ? ` <i>(+${missingItems.length - maxShow})</i>` : '';
+            line += `\n  └ ${contBadges}${extra}`;
+          }
+          ds.pendingLines.push(line);
+        } else {
+          ds.doneChips.push(`${safeName} (<code>${daGui}/${rows.length}</code>)`);
         }
       }
-      totalTrips += rows.length;
-      totalSent += daGui;
-      totalReady += sanSang;
-      totalMissing += thieu;
-
-      if (sanSang > 0 || thieu > 0) {
-        const badges = [];
-        if (sanSang > 0) badges.push(`sẵn sàng <b>${sanSang}</b>`);
-        if (thieu > 0) badges.push(`thiếu ĐK <b>${thieu}</b>`);
-        let line = `• <b>${safeName}</b> — <code>${daGui}/${rows.length}</code> (${badges.join(' · ')})`;
-        if (missingItems.length) {
-          const contBadges = missingItems.slice(0, 6).map((x) => `<code>${escapeHtml(x)}</code>`).join(', ');
-          const extra = missingItems.length > 6 ? ` <i>(+${missingItems.length - 6})</i>` : '';
-          line += `\n  └ ${contBadges}${extra}`;
-        }
-        pendingBlocks.push(line);
-      } else {
-        doneTripSum += rows.length;
-        doneBlocks.push(`• <b>${safeName}</b> — <code>${daGui}/${rows.length}</code>`);
-      }
+      daySections.push(buildXuatDaySection(d, ds, vnParts, true));
     }
 
-    const sections = [
-      `📤 <b>XEM TRƯỚC HÀNG XUẤT (${targetDates.join(' & ')} · Cont ${escapeHtml(cfg.xuatLoaiCont || "20'")})</b>\n<i>Tổng: <b>${totalTrips}</b> · Đã gửi: <b>${totalSent}</b> · Sẵn sàng: <b>${totalReady}</b> · Thiếu ĐK: <b>${totalMissing}</b></i>`
-    ];
-    if (pendingBlocks.length) sections.push(`⏳ <b>CHỜ ĐỦ 5 YẾU TỐ (${pendingBlocks.length} khách)</b>\n<blockquote>${pendingBlocks.join('\n')}</blockquote>`);
-    if (doneBlocks.length) sections.push(`✅ <b>ĐÃ GỬI ĐỦ (${doneBlocks.length} khách · ${doneTripSum} chuyến)</b>\n<blockquote expandable>${doneBlocks.join('\n')}</blockquote>`);
-    if (emptyNames.length) sections.push(`⚪ <b>KHÔNG CÓ CHUYẾN (${emptyNames.length} khách)</b>\n<blockquote expandable>${emptyNames.join('\n')}</blockquote>`);
-    ctx.reply(sections.join('\n\n'), { parse_mode: 'HTML' });
+    const header =
+      `📤 <b>XEM TRƯỚC HÀNG XUẤT · Cont ${escapeHtml(cfg.xuatLoaiCont || "20' + 40'VS")}</b>\n` +
+      `<i>Tổng: <b>${grandTotal}</b> · Đã gửi: <b>${grandSent}</b> · Sẵn sàng: <b>${grandReady}</b> · Thiếu ĐK: <b>${grandMissing}</b></i>`;
+
+    ctx.reply([header, ...daySections].join('\n\n'), { parse_mode: 'HTML' });
   } catch (err) {
     ctx.reply(`❌ Lỗi xem trước Hàng Xuất: ${err.message}`);
   }
