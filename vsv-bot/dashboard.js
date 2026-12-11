@@ -11,16 +11,17 @@ function escapeHtml(str) {
     .replace(/>/g, '&gt;');
 }
 
-async function fetchFieldOptions(chuhang, fieldName, targetYmd) {
+async function fetchFieldOptions(chuhang, fieldName, targetDates) {
+  const dateSet = new Set(Array.isArray(targetDates) ? targetDates : [targetDates]);
   const url = `https://track.jaywoodstore.workers.dev/?chuhang=${encodeURIComponent(chuhang)}&refresh=1`;
-  const res = await fetch(url, { cache: 'no-store' });
+  const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(20000) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = await res.json();
   if (!data.ok) throw new Error(data.error || 'API error');
 
   const counts = new Map();
   for (const r of data.rows || []) {
-    if (String(r.ngayTraHang || '').trim() !== targetYmd) continue;
+    if (!dateSet.has(String(r.ngayTraHang || '').trim())) continue;
     if (String(r.nhapXuat || '').trim().toUpperCase() !== 'N') continue;
     const val = String(r[fieldName] || '').trim();
     if (!val) continue;
@@ -32,7 +33,7 @@ async function fetchFieldOptions(chuhang, fieldName, targetYmd) {
 }
 
 async function fetchZaloGroups(pushUrl) {
-  const res = await fetch(`${pushUrl}/groups`);
+  const res = await fetch(`${pushUrl}/groups`, { signal: AbortSignal.timeout(15000) });
   const data = await res.json();
   if (!data.ok) throw new Error(data.error || 'Không lấy được nhóm Zalo');
   return (data.groups || []).sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'vi'));
@@ -199,20 +200,21 @@ export function registerDashboardActions(bot, deps) {
     await ctx.answerCbQuery('Đang tải danh sách từ TMS...');
     try {
       const chuhang = 'VSV';
-      const { tomorrowYmd } = getVnNowParts();
-      const items = await fetchFieldOptions(chuhang, fieldName, tomorrowYmd);
+      const { todayYmd, tomorrowYmd } = getVnNowParts();
+      const dateLabel = `${todayYmd} & ${tomorrowYmd}`;
+      const items = await fetchFieldOptions(chuhang, fieldName, [todayYmd, tomorrowYmd]);
       if (!items.length) {
         return ctx.editMessageText(
-          `⚠️ Không tìm thấy dữ liệu ${fieldName === 'khoTra' ? 'Kho trả' : 'Khách hàng'} nào cho ngày mai (${tomorrowYmd}).`,
+          `⚠️ Không tìm thấy dữ liệu ${fieldName === 'khoTra' ? 'Kho trả' : 'Khách hàng'} nào trong hôm nay & ngày mai (${dateLabel}).`,
           Markup.inlineKeyboard([[Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]])
         );
       }
-      wizardState.set(uid, { chuhang, fieldName, targetYmd: tomorrowYmd, items, groups: [], selectedName: '' });
+      wizardState.set(uid, { chuhang, fieldName, targetYmd: dateLabel, items, groups: [], selectedName: '' });
       const prefix = fieldName === 'khoTra' ? 'dkho' : 'dkh';
       const { rows, safePage, totalPages } = buildOptionsKeyboard(items, 0, prefix);
       const title = fieldName === 'khoTra' ? '🏭 <b>CHỌN KHO TRẢ (ưu tiên gửi riêng):</b>' : '🏢 <b>CHỌN KHÁCH HÀNG:</b>';
       await ctx.editMessageText(
-        `${title}\n<i>Ngày ${tomorrowYmd} · Trang ${safePage + 1}/${totalPages} · Tổng ${items.length} mục (Hàng Nhập)</i>`,
+        `${title}\n<i>Hôm nay & Mai (${dateLabel}) · Trang ${safePage + 1}/${totalPages} · Tổng ${items.length} mục (Hàng Nhập)</i>`,
         { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
       ).catch(() => undefined);
     } catch (err) {
