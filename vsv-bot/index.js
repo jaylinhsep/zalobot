@@ -34,6 +34,9 @@ function loadConfig() {
       xuatEnabled: true,
       xuatLoaiCont: "20'",
       xuatNextCheckAt: 0,
+      xuatReportChatId: '',
+      xuatReportThreadId: 0,
+      xuatReportChatTitle: '',
       customers: []
     };
     fs.writeFileSync(CONFIG_FILE, JSON.stringify(init, null, 2));
@@ -43,6 +46,9 @@ function loadConfig() {
   if (cfg.xuatEnabled === undefined) cfg.xuatEnabled = true;
   if (!cfg.xuatLoaiCont) cfg.xuatLoaiCont = "20'";
   if (cfg.xuatNextCheckAt === undefined) cfg.xuatNextCheckAt = 0;
+  if (cfg.xuatReportChatId === undefined) cfg.xuatReportChatId = '';
+  if (cfg.xuatReportThreadId === undefined) cfg.xuatReportThreadId = 0;
+  if (cfg.xuatReportChatTitle === undefined) cfg.xuatReportChatTitle = '';
   return cfg;
 }
 
@@ -1043,7 +1049,45 @@ bot.command('runx', async (ctx) => {
   const targetKey = (consumed ? args.slice(1) : args).join(' ').trim() || null;
   await ctx.reply(`⏳ Đang quét Hàng Xuất (X · Cont 20') ngày <code>${targetDates.join(' & ')}</code>...`, { parse_mode: 'HTML' });
   const res = await runXuatForCustomers(targetKey, targetDates);
-  ctx.reply(res.text, { parse_mode: 'HTML' });
+  await ctx.reply(res.text, { parse_mode: 'HTML' });
+  const cfg = loadConfig();
+  if (res.hasChanges && cfg.xuatReportChatId && String(ctx.chat?.id) !== String(cfg.xuatReportChatId)) {
+    await notifyXuat(`📤 <b>CẬP NHẬT HÀNG XUẤT</b>\n\n${res.text}`);
+  }
+});
+
+bot.command('setxuatgroup', async (ctx) => {
+  const arg = ctx.message.text.trim().split(/\s+/)[1];
+  const cfg = loadConfig();
+  if (arg && arg.toLowerCase() === 'off') {
+    cfg.xuatReportChatId = '';
+    cfg.xuatReportThreadId = 0;
+    cfg.xuatReportChatTitle = '';
+    saveConfig(cfg);
+    return ctx.reply('✅ Đã tắt gửi báo cáo Hàng Xuất sang nhóm riêng (sẽ gửi về chat riêng Admin).');
+  }
+  if (arg && /^-?\d+$/.test(arg)) {
+    cfg.xuatReportChatId = arg;
+    cfg.xuatReportThreadId = 0;
+    cfg.xuatReportChatTitle = arg;
+    saveConfig(cfg);
+    return ctx.reply(`✅ Đã đặt nhóm nhận báo cáo Hàng Xuất: <code>${arg}</code>`, { parse_mode: 'HTML' });
+  }
+  if (ctx.chat?.type === 'private') {
+    return ctx.reply(
+      'ℹ️ Hãy thêm Bot vào nhóm Telegram muốn nhận báo cáo Hàng Xuất, rồi gõ <code>/setxuatgroup</code> ngay trong nhóm (hoặc trong Topic) đó!\n\nHoặc gõ: <code>/setxuatgroup -100xxxxxxxxxx</code>\nTắt: <code>/setxuatgroup off</code>',
+      { parse_mode: 'HTML' }
+    );
+  }
+  cfg.xuatReportChatId = String(ctx.chat.id);
+  cfg.xuatReportThreadId = ctx.message.message_thread_id || 0;
+  cfg.xuatReportChatTitle = ctx.chat.title || String(ctx.chat.id);
+  saveConfig(cfg);
+  const topicNote = cfg.xuatReportThreadId ? ` (Topic ID: <code>${cfg.xuatReportThreadId}</code>)` : '';
+  ctx.reply(
+    `✅ Đã đặt nhóm này làm nơi nhận báo cáo Hàng Xuất:\n• Nhóm: <b>${escapeHtml(cfg.xuatReportChatTitle)}</b> (<code>${cfg.xuatReportChatId}</code>)${topicNote}`,
+    { parse_mode: 'HTML' }
+  );
 });
 
 bot.command('settime', (ctx) => {
@@ -1055,16 +1099,30 @@ bot.command('settime', (ctx) => {
   ctx.reply(`✅ Đã đổi giờ gửi tự động thành ${cfg.schedule} (giờ VN)`);
 });
 
-async function notifyAdmins(msg) {
+async function sendHtmlSafe(chatId, msg, extra = {}) {
   const safeMsg = msg.length > 4000 ? msg.slice(0, 3980) + '\n... (rút gọn)' : msg;
-  for (const adminId of ADMIN_IDS) {
-    try {
-      await bot.telegram.sendMessage(adminId, safeMsg, { parse_mode: 'HTML' });
-    } catch (err) {
-      console.error(`[vsv-bot] notifyAdmins(${adminId}) failed:`, err?.message || err);
-      await bot.telegram.sendMessage(adminId, safeMsg.replace(/<[^>]+>/g, '')).catch(() => {});
-    }
+  try {
+    await bot.telegram.sendMessage(chatId, safeMsg, { parse_mode: 'HTML', ...extra });
+  } catch (err) {
+    console.error(`[vsv-bot] sendHtmlSafe(${chatId}) failed:`, err?.message || err);
+    await bot.telegram.sendMessage(chatId, safeMsg.replace(/<[^>]+>/g, ''), extra).catch(() => {});
   }
+}
+
+async function notifyAdmins(msg) {
+  for (const adminId of ADMIN_IDS) {
+    await sendHtmlSafe(adminId, msg);
+  }
+}
+
+async function notifyXuat(msg) {
+  const cfg = loadConfig();
+  if (cfg.xuatReportChatId) {
+    const extra = cfg.xuatReportThreadId ? { message_thread_id: cfg.xuatReportThreadId } : {};
+    await sendHtmlSafe(cfg.xuatReportChatId, msg, extra);
+    return;
+  }
+  await notifyAdmins(msg);
 }
 
 setInterval(async () => {
@@ -1135,7 +1193,7 @@ setInterval(async () => {
       console.log(`[vsv-bot] Running 5m Export (X) scan for ${todayYmd} & ${tomorrowYmd}`);
       const xRes = await runXuatForCustomers(null, [todayYmd, tomorrowYmd]);
       if (xRes.hasChanges) {
-        notifyAdmins(`📤 <b>CẬP NHẬT HÀNG XUẤT (Tự động 5p)</b>\n\n${xRes.text}`);
+        notifyXuat(`📤 <b>CẬP NHẬT HÀNG XUẤT (Tự động 5p)</b>\n\n${xRes.text}`);
       }
     }
   } catch (err) {

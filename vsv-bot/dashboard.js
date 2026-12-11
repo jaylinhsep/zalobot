@@ -103,11 +103,15 @@ export function buildDashboardMessage(cfg, vnParts) {
     }
   }
 
+  const xuatTarget = cfg.xuatReportChatId
+    ? ` · Nhóm BC: <b>${escapeHtml(cfg.xuatReportChatTitle || cfg.xuatReportChatId)}</b>`
+    : ' · Nhóm BC: <i>Admin</i>';
+
   const text = [
     '🎛 <b>BẢNG ĐIỀU KHIỂN VSV-BOT</b>',
     `• Hôm nay: <code>${vnParts.todayYmd}</code> | Mai: <code>${vnParts.tomorrowYmd}</code>`,
     `• 📥 <b>Nhập (N):</b> <code>${cfg.schedule}</code> · ${nhapStatus} (theo dõi: <b>${watchLine}</b>) · <b>${nhapOn}/${nhapAll.length}</b>`,
-    `• 📤 <b>Xuất (X · ${escapeHtml(cfg.xuatLoaiCont || "20'")}):</b> ${xuatStatus} · <b>${xuatOn}/${xuatAll.length}</b>`
+    `• 📤 <b>Xuất (X · ${escapeHtml(cfg.xuatLoaiCont || "20'")}):</b> ${xuatStatus} · <b>${xuatOn}/${xuatAll.length}</b>${xuatTarget}`
   ].join('\n');
 
   const xuatToggleLabel = cfg.xuatEnabled !== false ? '⏸ Tắt Xuất 5p' : '▶️ Bật Xuất 5p';
