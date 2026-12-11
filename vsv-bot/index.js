@@ -49,7 +49,13 @@ function loadConfig() {
   if (cfg.xuatReportChatId === undefined) cfg.xuatReportChatId = '';
   if (cfg.xuatReportThreadId === undefined) cfg.xuatReportThreadId = 0;
   if (cfg.xuatReportChatTitle === undefined) cfg.xuatReportChatTitle = '';
+  if (cfg.xuatSkipDate === undefined) cfg.xuatSkipDate = '';
   return cfg;
+}
+
+function getDefaultXuatDates(cfg, vnParts) {
+  if (cfg.xuatSkipDate === vnParts.todayYmd) return [vnParts.tomorrowYmd];
+  return [vnParts.todayYmd, vnParts.tomorrowYmd];
 }
 
 function saveConfig(cfg) {
@@ -352,6 +358,49 @@ async function recallZaloMessage(zaloId, prev) {
   }
 }
 
+async function recallExportBatch(targetYmd, maxAgeMinutes = null) {
+  const sent = loadSent();
+  const dayMap = sent[targetYmd];
+  if (!dayMap || typeof dayMap !== 'object') {
+    return { total: 0, okCount: 0, failCount: 0, skippedNoId: 0, sampleErrors: [] };
+  }
+  const now = Date.now();
+  const cutoff = maxAgeMinutes != null ? now - maxAgeMinutes * 60 * 1000 : 0;
+  const entries = Object.entries(dayMap).filter(([k, v]) => {
+    if (!k.startsWith('X|') || !v || v.msgId == null) return false;
+    if (maxAgeMinutes != null && Number(v.updatedAt || 0) < cutoff) return false;
+    return true;
+  });
+
+  let okCount = 0;
+  let failCount = 0;
+  let skippedNoId = 0;
+  const sampleErrors = [];
+
+  for (const [rKey, entry] of entries) {
+    const zaloId = rKey.split('|')[1];
+    const res = await recallZaloMessage(zaloId, entry);
+    if (res.ok) {
+      okCount++;
+      await new Promise((r) => setTimeout(r, 400));
+    } else if (res.skipped) {
+      skippedNoId++;
+    } else {
+      failCount++;
+      if (sampleErrors.length < 3) sampleErrors.push(res.error || 'Lỗi không xác định');
+    }
+    dayMap[rKey] = {
+      ...entry,
+      msgId: res.ok || res.skipped ? null : entry.msgId,
+      cliMsgId: res.ok || res.skipped ? 0 : (entry.cliMsgId || 0),
+      skipped: true,
+      recalledAt: Date.now()
+    };
+  }
+  if (entries.length > 0) saveSent(sent);
+  return { total: entries.length, okCount, failCount, skippedNoId, sampleErrors };
+}
+
 function getRowKey(c, row) {
   return `${c.zaloId}|${getTripKey(c, row)}`;
 }
@@ -628,7 +677,7 @@ async function runXuatForCustomers(targetKey = null, forcedDates = null) {
     const sent = loadSent();
     const vnParts = getVnNowParts();
     const { todayYmd, tomorrowYmd } = vnParts;
-    const targetDates = Array.isArray(forcedDates) && forcedDates.length ? forcedDates : [todayYmd, tomorrowYmd];
+    const targetDates = Array.isArray(forcedDates) && forcedDates.length ? forcedDates : getDefaultXuatDates(cfg, vnParts);
     for (const d of targetDates) {
       if (!sent[d]) sent[d] = {};
     }
@@ -705,6 +754,11 @@ async function runXuatForCustomers(targetKey = null, forcedDates = null) {
             const rKey = `X|${c.zaloId}|${getXuatTripKey(row)}`;
             const driverSig = getXuatDriverSig(row);
             const prev = sent[d]?.[rKey];
+
+            if (prev?.skipped) {
+              alreadySent++;
+              continue;
+            }
 
             if (!isXuatRowComplete(row)) {
               const lbl = String(row.soCont || '').trim() || `PO:${row.idPo || '?'}`;
@@ -844,6 +898,7 @@ bot.start((ctx) =>
       '• /run [homnay|ngaymai|ngaymot] [tên] - Gửi Hàng Nhập (N)\n' +
       '• /previewx - Xem trước Hàng Xuất (X · 20\' · Nay+Mai)\n' +
       '• /runx [homnay|ngaymai|tên] - Quét & gửi Hàng Xuất (X)\n' +
+      '• /recallx [30p|2h|homnay|ngaymai] - Thu hồi tin Xuất đã gửi\n' +
       '• /list - Xem toàn bộ cấu hình Nhập & Xuất\n' +
       '• /settime <HH:MM> - Đổi giờ gửi Hàng Nhập'
   )
@@ -852,9 +907,12 @@ bot.start((ctx) =>
 registerDashboardActions(bot, {
   loadConfig,
   saveConfig,
+  loadSent,
   getVnNowParts,
+  getDefaultXuatDates,
   runForCustomers,
   runXuatForCustomers,
+  recallExportBatch,
   pushUrl: PUSH_URL
 });
 
@@ -1118,8 +1176,8 @@ bot.command('previewx', async (ctx) => {
   const args = ctx.message.text.trim().split(/\s+/).slice(1);
   const { dateYmd } = parseDateArg(args[0]);
   const vnParts = getVnNowParts();
-  const targetDates = dateYmd ? [dateYmd] : [vnParts.todayYmd, vnParts.tomorrowYmd];
   const cfg = loadConfig();
+  const targetDates = dateYmd ? [dateYmd] : getDefaultXuatDates(cfg, vnParts);
   const sent = loadSent();
   const enabledAll = cfg.customers
     .filter((c) => c.enabled !== false && c.nhapXuat === 'X')
@@ -1170,8 +1228,9 @@ bot.command('previewx', async (ctx) => {
         const missingItems = [];
         for (const r of rows) {
           const rKey = `X|${c.zaloId}|${getXuatTripKey(r)}`;
-          const wasSent = Boolean(sent[d]?.[rKey]);
-          if (wasSent && isXuatRowComplete(r)) daGui++;
+          const prev = sent[d]?.[rKey];
+          const wasSent = Boolean(prev);
+          if (prev?.skipped || (wasSent && isXuatRowComplete(r))) daGui++;
           else if (isXuatRowComplete(r)) sanSang++;
           else {
             thieu++;
@@ -1220,8 +1279,8 @@ bot.command('previewx', async (ctx) => {
 bot.command('runx', async (ctx) => {
   const args = ctx.message.text.trim().split(/\s+/).slice(1);
   const { dateYmd, consumed } = parseDateArg(args[0]);
-  const { todayYmd, tomorrowYmd } = getVnNowParts();
-  const targetDates = dateYmd ? [dateYmd] : [todayYmd, tomorrowYmd];
+  const vnParts = getVnNowParts();
+  const targetDates = dateYmd ? [dateYmd] : getDefaultXuatDates(loadConfig(), vnParts);
   const targetKey = (consumed ? args.slice(1) : args).join(' ').trim() || null;
   await ctx.reply(`⏳ Đang quét Hàng Xuất (X · Cont 20') ngày <code>${targetDates.join(' & ')}</code>...`, { parse_mode: 'HTML' });
   const res = await runXuatForCustomers(targetKey, targetDates);
@@ -1366,8 +1425,9 @@ setInterval(async () => {
       latestCfg.xuatNextCheckAt = Date.now() + XUAT_INTERVAL_MS;
       saveConfig(latestCfg);
 
-      console.log(`[vsv-bot] Running 5m Export (X) scan for ${todayYmd} & ${tomorrowYmd}`);
-      const xRes = await runXuatForCustomers(null, [todayYmd, tomorrowYmd]);
+      const scanDates = getDefaultXuatDates(latestCfg, { todayYmd, tomorrowYmd });
+      console.log(`[vsv-bot] Running 5m Export (X) scan for ${scanDates.join(' & ')}`);
+      const xRes = await runXuatForCustomers(null, scanDates);
       if (xRes.hasChanges) {
         notifyXuat(`📤 <b>CẬP NHẬT HÀNG XUẤT (Tự động 5p)</b>\n\n${xRes.text}`);
       }

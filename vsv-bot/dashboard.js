@@ -145,15 +145,19 @@ export function buildDashboardMessage(cfg, vnParts) {
   const xuatTarget = cfg.xuatReportChatId
     ? ` · Nhóm BC: <b>${escapeHtml(cfg.xuatReportChatTitle || cfg.xuatReportChatId)}</b>`
     : ' · Nhóm BC: <i>Admin</i>';
+  const skipTodayNote =
+    cfg.xuatSkipDate === vnParts.todayYmd ? ` · <i>Đang tắt quét Hôm nay</i>` : '';
 
   const text = [
     '🎛 <b>BẢNG ĐIỀU KHIỂN VSV-BOT</b>',
     `• Hôm nay: <code>${vnParts.todayYmd}</code> | Mai: <code>${vnParts.tomorrowYmd}</code>`,
     `• 📥 <b>Nhập (N):</b> <code>${cfg.schedule}</code> · ${nhapStatus} (theo dõi: <b>${watchLine}</b>) · <b>${nhapOn}/${nhapAll.length}</b>`,
-    `• 📤 <b>Xuất (X · ${escapeHtml(cfg.xuatLoaiCont || "20'")}):</b> ${xuatStatus} · <b>${xuatOn}/${xuatAll.length}</b>${xuatTarget}`
+    `• 📤 <b>Xuất (X · ${escapeHtml(cfg.xuatLoaiCont || "20'")}):</b> ${xuatStatus} · <b>${xuatOn}/${xuatAll.length}</b>${xuatTarget}${skipTodayNote}`
   ].join('\n');
 
   const xuatToggleLabel = cfg.xuatEnabled !== false ? '⏸ Tắt Xuất 5p' : '▶️ Bật Xuất 5p';
+  const xuatScanLabel =
+    cfg.xuatSkipDate === vnParts.todayYmd ? '📤 Xuất: Quét Mai' : '📤 Xuất: Quét Nay+Mai';
 
   const keyboard = Markup.inlineKeyboard([
     [
@@ -161,8 +165,11 @@ export function buildDashboardMessage(cfg, vnParts) {
       Markup.button.callback('📅 Nhập: Quét nay', 'dash_scan_today')
     ],
     [
-      Markup.button.callback('📤 Xuất: Quét Nay+Mai', 'dash_scan_xuat'),
+      Markup.button.callback(xuatScanLabel, 'dash_scan_xuat'),
       Markup.button.callback(xuatToggleLabel, 'dash_toggle_xuat')
+    ],
+    [
+      Markup.button.callback('⏪ Thu hồi Xuất / Tắt Hôm nay', 'dash_recall_xuat')
     ],
     [
       Markup.button.callback('➕ Nhập: Kho trả', 'dash_add_kho'),
@@ -251,7 +258,142 @@ function buildManagerKeyboard(cfg, page) {
 }
 
 export function registerDashboardActions(bot, deps) {
-  const { loadConfig, saveConfig, getVnNowParts, runForCustomers, runXuatForCustomers, pushUrl } = deps;
+  const {
+    loadConfig,
+    saveConfig,
+    loadSent,
+    getVnNowParts,
+    getDefaultXuatDates,
+    runForCustomers,
+    runXuatForCustomers,
+    recallExportBatch,
+    pushUrl
+  } = deps;
+
+  function buildRecallXPayload() {
+    const cfg = loadConfig();
+    const sent = loadSent();
+    const vnParts = getVnNowParts();
+    const now = Date.now();
+    const countRecent = (ymd, maxMin) => {
+      const m = sent[ymd];
+      if (!m || typeof m !== 'object') return 0;
+      const cutoff = maxMin != null ? now - maxMin * 60 * 1000 : 0;
+      return Object.entries(m).filter(
+        ([k, v]) => k.startsWith('X|') && v && v.msgId != null && (maxMin == null || Number(v.updatedAt || 0) >= cutoff)
+      ).length;
+    };
+    const cToday30 = countRecent(vnParts.todayYmd, 30);
+    const cToday2h = countRecent(vnParts.todayYmd, 120);
+    const cTodayAll = countRecent(vnParts.todayYmd, null);
+    const cTomorrowAll = countRecent(vnParts.tomorrowYmd, null);
+    const isSkipToday = cfg.xuatSkipDate === vnParts.todayYmd;
+
+    const text =
+      `⏪ <b>THU HỒI TIN HÀNG XUẤT ĐÃ GỬI ZALO</b>\n\n` +
+      `• Hôm nay (<code>${vnParts.todayYmd}</code>): <b>${cTodayAll}</b> tin (30p qua: <b>${cToday30}</b> · 2h qua: <b>${cToday2h}</b>)\n` +
+      `• Ngày mai (<code>${vnParts.tomorrowYmd}</code>): <b>${cTomorrowAll}</b> tin\n` +
+      `• Quét Xuất Hôm nay: ${isSkipToday ? '🚫 <b>Đang tắt</b> (chỉ quét Ngày mai)' : '🟢 Đang bật'}\n\n` +
+      `<i>Tin đã thu hồi sẽ được đánh dấu bỏ qua để bot không tự gửi lại nữa.</i>`;
+
+    const skipLabel = isSkipToday
+      ? `✅ Bật lại quét Xuất Nay (${vnParts.todayYmd})`
+      : `🚫 Tắt quét Xuất Hôm Nay (${vnParts.todayYmd})`;
+
+    const extra = {
+      parse_mode: 'HTML',
+      ...Markup.inlineKeyboard([
+        [Markup.button.callback(`⏪ Hôm nay · 30p gần nhất (${cToday30})`, 'rx_run_today_30')],
+        [Markup.button.callback(`⏪ Hôm nay · 2 giờ gần nhất (${cToday2h})`, 'rx_run_today_120')],
+        [Markup.button.callback(`⏪ Hôm nay · TẤT CẢ (${cTodayAll})`, 'rx_run_today_all')],
+        [Markup.button.callback(`⏪ Ngày mai · TẤT CẢ (${cTomorrowAll})`, 'rx_run_tomorrow_all')],
+        [Markup.button.callback(skipLabel, 'rx_toggle_skiptoday')],
+        [Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]
+      ])
+    };
+    return { text, extra };
+  }
+
+  function formatRecallResult(targetYmd, res, cfg, vnParts) {
+    let msg =
+      `⏪ <b>KẾT QUẢ THU HỒI HÀNG XUẤT (${targetYmd})</b>\n\n` +
+      `• Thu hồi trên Zalo: <b>${res.okCount}/${res.total}</b> tin`;
+    if (res.failCount > 0) {
+      msg += `\n• ⚠️ Lỗi / quá hạn thu hồi Zalo: <b>${res.failCount}</b>`;
+      if (res.sampleErrors?.length) {
+        msg += ` (<code>${escapeHtml(res.sampleErrors[0])}</code>)`;
+      }
+    }
+    if (res.total > 0) {
+      msg += `\n• Đã khóa <b>${res.total}</b> chuyến này để bot không tự gửi lại.`;
+    } else {
+      msg += `\n<i>Không có tin nào khớp điều kiện thu hồi.</i>`;
+    }
+    const buttons = [];
+    if (targetYmd === vnParts.todayYmd && cfg.xuatSkipDate !== vnParts.todayYmd) {
+      buttons.push([
+        Markup.button.callback(`🚫 Dừng hẳn quét Xuất Hôm Nay (${vnParts.todayYmd})`, 'rx_toggle_skiptoday')
+      ]);
+    }
+    buttons.push([Markup.button.callback('⏪ Menu Thu hồi', 'dash_recall_xuat'), Markup.button.callback('🏠 Menu chính', 'dash_back_menu')]);
+    return { text: msg, extra: { parse_mode: 'HTML', ...Markup.inlineKeyboard(buttons) } };
+  }
+
+  bot.command('recallx', async (ctx) => {
+    const arg = (ctx.message.text.trim().split(/\s+/)[1] || '').toLowerCase();
+    const vnParts = getVnNowParts();
+    const cfg = loadConfig();
+    if (!arg) {
+      const { text, extra } = buildRecallXPayload();
+      return ctx.reply(text, extra);
+    }
+    let targetYmd = vnParts.todayYmd;
+    let maxMin = null;
+    if (arg === '30p' || arg === '30m' || arg === '30') maxMin = 30;
+    else if (arg === '60p' || arg === '1h') maxMin = 60;
+    else if (arg === '2h' || arg === '120p') maxMin = 120;
+    else if (arg === 'ngaymai' || arg === 'tomorrow') targetYmd = vnParts.tomorrowYmd;
+    else if (/^\d{4}-\d{2}-\d{2}$/.test(arg)) targetYmd = arg;
+    else if (arg !== 'homnay' && arg !== 'today' && arg !== 'all') {
+      const { text, extra } = buildRecallXPayload();
+      return ctx.reply(text, extra);
+    }
+    await ctx.reply(`⏳ Đang thu hồi tin Hàng Xuất ngày <code>${targetYmd}</code>...`, { parse_mode: 'HTML' });
+    const res = await recallExportBatch(targetYmd, maxMin);
+    const out = formatRecallResult(targetYmd, res, cfg, vnParts);
+    await ctx.reply(out.text, out.extra);
+  });
+
+  bot.action('dash_recall_xuat', async (ctx) => {
+    await ctx.answerCbQuery();
+    const { text, extra } = buildRecallXPayload();
+    await ctx.editMessageText(text, extra).catch(() => undefined);
+  });
+
+  const handleRecallAction = (scope, maxMin) => async (ctx) => {
+    await ctx.answerCbQuery('Đang thu hồi trên Zalo...');
+    const vnParts = getVnNowParts();
+    const targetYmd = scope === 'tomorrow' ? vnParts.tomorrowYmd : vnParts.todayYmd;
+    const res = await recallExportBatch(targetYmd, maxMin);
+    const out = formatRecallResult(targetYmd, res, loadConfig(), vnParts);
+    await ctx.editMessageText(out.text, out.extra).catch(() => undefined);
+  };
+
+  bot.action('rx_run_today_30', handleRecallAction('today', 30));
+  bot.action('rx_run_today_120', handleRecallAction('today', 120));
+  bot.action('rx_run_today_all', handleRecallAction('today', null));
+  bot.action('rx_run_tomorrow_all', handleRecallAction('tomorrow', null));
+
+  bot.action('rx_toggle_skiptoday', async (ctx) => {
+    const cfg = loadConfig();
+    const vnParts = getVnNowParts();
+    const turningOffToday = cfg.xuatSkipDate !== vnParts.todayYmd;
+    cfg.xuatSkipDate = turningOffToday ? vnParts.todayYmd : '';
+    saveConfig(cfg);
+    await ctx.answerCbQuery(turningOffToday ? `Đã TẮT quét Xuất hôm nay (${vnParts.todayYmd})` : 'Đã BẬT lại quét Xuất hôm nay');
+    const { text, extra } = buildRecallXPayload();
+    await ctx.editMessageText(text, extra).catch(() => undefined);
+  });
 
   bot.command('menu', async (ctx) => {
     const { text, extra } = buildDashboardMessage(loadConfig(), getVnNowParts());
@@ -305,9 +447,11 @@ export function registerDashboardActions(bot, deps) {
   });
 
   bot.action('dash_scan_xuat', async (ctx) => {
-    await ctx.answerCbQuery('Đang quét Xuất Nay + Mai...');
-    const { todayYmd, tomorrowYmd } = getVnNowParts();
-    const res = await runXuatForCustomers(null, [todayYmd, tomorrowYmd]);
+    const cfg = loadConfig();
+    const vnParts = getVnNowParts();
+    const dates = getDefaultXuatDates(cfg, vnParts);
+    await ctx.answerCbQuery(`Đang quét Xuất (${dates.join(' & ')})...`);
+    const res = await runXuatForCustomers(null, dates);
     await ctx.reply(res.text, { parse_mode: 'HTML' });
   });
 
