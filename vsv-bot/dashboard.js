@@ -2,6 +2,7 @@ import { Markup } from 'telegraf';
 
 const PAGE_SIZE = 8;
 const MGR_PAGE_SIZE = 8;
+const XUAT_API_URL = 'https://huuhoanet.jaywoodstore.workers.dev/?refresh=1';
 const wizardState = new Map();
 
 function escapeHtml(str) {
@@ -29,7 +30,36 @@ async function fetchFieldOptions(chuhang, fieldName, targetDates) {
   }
   return [...counts.entries()]
     .sort((a, b) => a[0].localeCompare(b[0], 'vi'))
-    .map(([name, count]) => ({ name, count }));
+    .map(([name, count]) => ({ name, count, chuhang }));
+}
+
+async function fetchXuatFieldOptions(fieldName, targetDates, loaiContFilter = "20'") {
+  const dateSet = new Set(Array.isArray(targetDates) ? targetDates : [targetDates]);
+  const res = await fetch(XUAT_API_URL, { cache: 'no-store', signal: AbortSignal.timeout(20000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || 'API error');
+
+  const f = String(loaiContFilter || "20'").toUpperCase();
+  const counts = new Map();
+  for (const r of data.rows || []) {
+    if (!dateSet.has(String(r.ngayTraHang || '').trim())) continue;
+    if (String(r.nhapXuat || '').trim().toUpperCase() !== 'X') continue;
+    const lc = String(r.loaiCont || '').toUpperCase();
+    if (f.includes('20') && !lc.includes('20')) continue;
+    if (f.includes('40') && !lc.includes('40')) continue;
+
+    const owner = String(r.chuHang || 'ALL').trim().toUpperCase();
+    const val = String(r[fieldName] || '').trim();
+    if (!val) continue;
+    const key = `${owner}::${val}`;
+    const prev = counts.get(key) || { name: val, chuhang: owner, count: 0 };
+    prev.count++;
+    counts.set(key, prev);
+  }
+  return [...counts.values()].sort((a, b) =>
+    `${a.chuhang} ${a.name}`.localeCompare(`${b.chuhang} ${b.name}`, 'vi')
+  );
 }
 
 async function fetchZaloGroups(pushUrl) {
@@ -40,45 +70,69 @@ async function fetchZaloGroups(pushUrl) {
 }
 
 export function buildDashboardMessage(cfg, vnParts) {
-  const enabledCount = cfg.customers.filter((c) => c.enabled !== false).length;
-  const totalCount = cfg.customers.length;
+  const nhapAll = cfg.customers.filter((c) => (c.nhapXuat || 'N') === 'N');
+  const nhapOn = nhapAll.filter((c) => c.enabled !== false).length;
+  const xuatAll = cfg.customers.filter((c) => c.nhapXuat === 'X');
+  const xuatOn = xuatAll.filter((c) => c.enabled !== false).length;
 
-  let statusLine = '⚪ Đang nghỉ';
+  let nhapStatus = '⚪ Đang nghỉ';
   let watchLine = 'Không';
-
   if (cfg.nextCheckAt > 0 && cfg.activeTargetDate) {
     const vnTime = new Intl.DateTimeFormat('vi-VN', {
       timeZone: 'Asia/Ho_Chi_Minh',
       hour: '2-digit',
       minute: '2-digit'
     }).format(new Date(cfg.nextCheckAt));
-    statusLine = `🟢 Đang theo dõi (check lại lúc ${vnTime})`;
+    nhapStatus = `🟢 Đang theo dõi (check ${vnTime})`;
     watchLine = cfg.activeTargetDate;
+  }
+
+  let xuatStatus = '⚪ Đang tắt';
+  if (cfg.xuatEnabled !== false) {
+    if (xuatOn === 0) {
+      xuatStatus = '🟡 Bật (chưa có khách Xuất)';
+    } else if (cfg.xuatNextCheckAt > 0) {
+      const xTime = new Intl.DateTimeFormat('vi-VN', {
+        timeZone: 'Asia/Ho_Chi_Minh',
+        hour: '2-digit',
+        minute: '2-digit'
+      }).format(new Date(cfg.xuatNextCheckAt));
+      xuatStatus = `🟢 Quét 5p (check ${xTime})`;
+    } else {
+      xuatStatus = '🟢 Đang bật (quét mỗi 5p)';
+    }
   }
 
   const text = [
     '🎛 <b>BẢNG ĐIỀU KHIỂN VSV-BOT</b>',
     `• Hôm nay: <code>${vnParts.todayYmd}</code> | Mai: <code>${vnParts.tomorrowYmd}</code>`,
-    `• Giờ tự động: <code>${cfg.schedule}</code> (VN) | Lặp: <code>15p</code>`,
-    `• Trạng thái: ${statusLine}`,
-    `• Đang theo dõi: <b>${watchLine}</b>`,
-    `• Khách bật: <b>${enabledCount}/${totalCount}</b>`
+    `• 📥 <b>Nhập (N):</b> <code>${cfg.schedule}</code> · ${nhapStatus} (theo dõi: <b>${watchLine}</b>) · <b>${nhapOn}/${nhapAll.length}</b>`,
+    `• 📤 <b>Xuất (X · ${escapeHtml(cfg.xuatLoaiCont || "20'")}):</b> ${xuatStatus} · <b>${xuatOn}/${xuatAll.length}</b>`
   ].join('\n');
+
+  const xuatToggleLabel = cfg.xuatEnabled !== false ? '⏸ Tắt Xuất 5p' : '▶️ Bật Xuất 5p';
 
   const keyboard = Markup.inlineKeyboard([
     [
-      Markup.button.callback('🔍 Quét ngày mai', 'dash_scan_tomorrow'),
-      Markup.button.callback('📅 Quét hôm nay', 'dash_scan_today')
+      Markup.button.callback('🔍 Nhập: Quét mai', 'dash_scan_tomorrow'),
+      Markup.button.callback('📅 Nhập: Quét nay', 'dash_scan_today')
     ],
     [
-      Markup.button.callback('➕ Thêm Kho trả PO', 'dash_add_kho'),
-      Markup.button.callback('➕ Thêm Khách hàng', 'dash_add_khach')
+      Markup.button.callback('📤 Xuất: Quét Nay+Mai', 'dash_scan_xuat'),
+      Markup.button.callback(xuatToggleLabel, 'dash_toggle_xuat')
     ],
     [
-      Markup.button.callback('👥 Quản lý / Xóa khách', 'dash_mgr_0')
+      Markup.button.callback('➕ Nhập: Kho trả', 'dash_add_kho'),
+      Markup.button.callback('➕ Nhập: Khách hàng', 'dash_add_khach')
     ],
     [
-      Markup.button.callback('⏹ Dừng lặp 15p', 'dash_stop_loop'),
+      Markup.button.callback('➕ Xuất: Thêm Kho/Khách', 'dash_add_xuat_type')
+    ],
+    [
+      Markup.button.callback('👥 Quản lý / Xóa (Nhập & Xuất)', 'dash_mgr_0')
+    ],
+    [
+      Markup.button.callback('⏹ Dừng lặp Nhập 15p', 'dash_stop_loop'),
       Markup.button.callback('🔄 Làm mới', 'dash_refresh')
     ]
   ]);
@@ -86,14 +140,15 @@ export function buildDashboardMessage(cfg, vnParts) {
   return { text, extra: { parse_mode: 'HTML', ...keyboard } };
 }
 
-function buildOptionsKeyboard(items, page, prefix) {
+function buildOptionsKeyboard(items, page, prefix, showOwner = false) {
   const totalPages = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
   const safePage = Math.max(0, Math.min(page, totalPages - 1));
   const slice = items.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
 
   const rows = slice.map((item, idx) => {
     const realIdx = safePage * PAGE_SIZE + idx;
-    const label = `${realIdx + 1}. ${item.name} (${item.count})`;
+    const ownerPrefix = showOwner && item.chuhang ? `[${item.chuhang}] ` : '';
+    const label = `${realIdx + 1}. ${ownerPrefix}${item.name} (${item.count})`;
     return [Markup.button.callback(label.slice(0, 60), `${prefix}_sel_${realIdx}`)];
   });
 
@@ -134,8 +189,9 @@ function buildManagerKeyboard(cfg, page) {
   const rows = slice.map((c, idx) => {
     const realIdx = safePage * MGR_PAGE_SIZE + idx;
     const icon = c.enabled === false ? '❌' : '✅';
-    const tag = c.filterField === 'khoTra' ? ' [Kho]' : '';
-    const label = `${icon} ${realIdx + 1}. ${c.khachFilter || c.chuhang}${tag}`;
+    const nx = c.nhapXuat === 'X' ? '[X]' : '[N]';
+    const tag = c.filterField === 'khoTra' ? '(Kho)' : '';
+    const label = `${icon}${nx} ${realIdx + 1}. ${c.khachFilter || c.chuhang}${tag}`;
     return [
       Markup.button.callback(label.slice(0, 44), `dmgr_tog_${safePage}_${realIdx}`),
       Markup.button.callback('🗑 Xóa', `dmgr_ask_${safePage}_${realIdx}`)
@@ -152,7 +208,7 @@ function buildManagerKeyboard(cfg, page) {
 }
 
 export function registerDashboardActions(bot, deps) {
-  const { loadConfig, saveConfig, getVnNowParts, runForCustomers, pushUrl } = deps;
+  const { loadConfig, saveConfig, getVnNowParts, runForCustomers, runXuatForCustomers, pushUrl } = deps;
 
   bot.command('menu', async (ctx) => {
     const { text, extra } = buildDashboardMessage(loadConfig(), getVnNowParts());
@@ -176,45 +232,94 @@ export function registerDashboardActions(bot, deps) {
     cfg.nextCheckAt = 0;
     cfg.activeTargetDate = '';
     saveConfig(cfg);
-    await ctx.answerCbQuery('Đã dừng lặp 15p');
+    await ctx.answerCbQuery('Đã dừng lặp Nhập 15p');
+    const { text, extra } = buildDashboardMessage(cfg, getVnNowParts());
+    await ctx.editMessageText(text, extra).catch(() => undefined);
+  });
+
+  bot.action('dash_toggle_xuat', async (ctx) => {
+    const cfg = loadConfig();
+    cfg.xuatEnabled = cfg.xuatEnabled === false;
+    if (cfg.xuatEnabled) cfg.xuatNextCheckAt = Date.now() + 3000;
+    saveConfig(cfg);
+    await ctx.answerCbQuery(cfg.xuatEnabled ? 'Đã BẬT quét Xuất 5p' : 'Đã TẮT quét Xuất 5p');
     const { text, extra } = buildDashboardMessage(cfg, getVnNowParts());
     await ctx.editMessageText(text, extra).catch(() => undefined);
   });
 
   bot.action('dash_scan_tomorrow', async (ctx) => {
-    await ctx.answerCbQuery('Đang quét ngày mai...');
+    await ctx.answerCbQuery('Đang quét Nhập ngày mai...');
     const { tomorrowYmd } = getVnNowParts();
     const res = await runForCustomers(null, tomorrowYmd);
-    await ctx.reply(`🔍 <b>Kết quả quét ngày mai (${tomorrowYmd})</b>\n\n${res.text}`, { parse_mode: 'HTML' });
+    await ctx.reply(`🔍 <b>Kết quả Nhập ngày mai (${tomorrowYmd})</b>\n\n${res.text}`, { parse_mode: 'HTML' });
   });
 
   bot.action('dash_scan_today', async (ctx) => {
-    await ctx.answerCbQuery('Đang quét hôm nay...');
+    await ctx.answerCbQuery('Đang quét Nhập hôm nay...');
     const { todayYmd } = getVnNowParts();
     const res = await runForCustomers(null, todayYmd);
-    await ctx.reply(`📅 <b>Kết quả quét hôm nay (${todayYmd})</b>\n\n${res.text}`, { parse_mode: 'HTML' });
+    await ctx.reply(`📅 <b>Kết quả Nhập hôm nay (${todayYmd})</b>\n\n${res.text}`, { parse_mode: 'HTML' });
   });
 
-  async function openPicker(ctx, fieldName) {
+  bot.action('dash_scan_xuat', async (ctx) => {
+    await ctx.answerCbQuery('Đang quét Xuất Nay + Mai...');
+    const { todayYmd, tomorrowYmd } = getVnNowParts();
+    const res = await runXuatForCustomers(null, [todayYmd, tomorrowYmd]);
+    await ctx.reply(res.text, { parse_mode: 'HTML' });
+  });
+
+  bot.action('dash_add_xuat_type', async (ctx) => {
+    await ctx.answerCbQuery();
+    await ctx.editMessageText(
+      '📤 <b>THÊM CẤU HÌNH HÀNG XUẤT (Cont 20\')</b>\nChọn cách lọc muốn thêm:',
+      {
+        parse_mode: 'HTML',
+        ...Markup.inlineKeyboard([
+          [Markup.button.callback('🏭 Xuất theo Kho đóng (Ưu tiên)', 'dash_add_xkho')],
+          [Markup.button.callback('🏢 Xuất theo Khách hàng', 'dash_add_xkhach')],
+          [Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]
+        ])
+      }
+    ).catch(() => undefined);
+  });
+
+  async function openPicker(ctx, fieldName, nhapXuat = 'N') {
     const uid = String(ctx.from?.id || '');
     await ctx.answerCbQuery('Đang tải danh sách từ TMS...');
     try {
-      const chuhang = 'VSV';
+      const cfg = loadConfig();
       const { todayYmd, tomorrowYmd } = getVnNowParts();
       const dateLabel = `${todayYmd} & ${tomorrowYmd}`;
-      const items = await fetchFieldOptions(chuhang, fieldName, [todayYmd, tomorrowYmd]);
+      const items =
+        nhapXuat === 'X'
+          ? await fetchXuatFieldOptions(fieldName, [todayYmd, tomorrowYmd], cfg.xuatLoaiCont || "20'")
+          : await fetchFieldOptions('VSV', fieldName, [todayYmd, tomorrowYmd]);
+
       if (!items.length) {
         return ctx.editMessageText(
-          `⚠️ Không tìm thấy dữ liệu ${fieldName === 'khoTra' ? 'Kho trả' : 'Khách hàng'} nào trong hôm nay & ngày mai (${dateLabel}).`,
+          `⚠️ Không tìm thấy dữ liệu ${nhapXuat === 'X' ? 'Hàng Xuất (20\')' : 'Hàng Nhập'} cho ${fieldName === 'khoTra' ? 'Kho' : 'Khách hàng'} trong hôm nay & ngày mai (${dateLabel}).`,
           Markup.inlineKeyboard([[Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]])
         );
       }
-      wizardState.set(uid, { chuhang, fieldName, targetYmd: dateLabel, items, groups: [], selectedName: '' });
-      const prefix = fieldName === 'khoTra' ? 'dkho' : 'dkh';
-      const { rows, safePage, totalPages } = buildOptionsKeyboard(items, 0, prefix);
-      const title = fieldName === 'khoTra' ? '🏭 <b>CHỌN KHO TRẢ (ưu tiên gửi riêng):</b>' : '🏢 <b>CHỌN KHÁCH HÀNG:</b>';
+      wizardState.set(uid, {
+        nhapXuat,
+        fieldName,
+        targetYmd: dateLabel,
+        items,
+        groups: [],
+        selectedName: '',
+        selectedChuhang: 'VSV'
+      });
+      const prefix = nhapXuat === 'X'
+        ? (fieldName === 'khoTra' ? 'dxkho' : 'dxkh')
+        : (fieldName === 'khoTra' ? 'dkho' : 'dkh');
+      const { rows, safePage, totalPages } = buildOptionsKeyboard(items, 0, prefix, nhapXuat === 'X');
+      const nxLabel = nhapXuat === 'X' ? `XUẤT (Cont ${cfg.xuatLoaiCont || "20'"})` : 'NHẬP (VSV)';
+      const title = fieldName === 'khoTra'
+        ? `🏭 <b>CHỌN KHO ${nxLabel} (ưu tiên):</b>`
+        : `🏢 <b>CHỌN KHÁCH HÀNG ${nxLabel}:</b>`;
       await ctx.editMessageText(
-        `${title}\n<i>Hôm nay & Mai (${dateLabel}) · Trang ${safePage + 1}/${totalPages} · Tổng ${items.length} mục (Hàng Nhập)</i>`,
+        `${title}\n<i>Hôm nay & Mai (${dateLabel}) · Trang ${safePage + 1}/${totalPages} · Tổng ${items.length} mục</i>`,
         { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
       ).catch(() => undefined);
     } catch (err) {
@@ -222,25 +327,30 @@ export function registerDashboardActions(bot, deps) {
     }
   }
 
-  bot.action('dash_add_kho', (ctx) => openPicker(ctx, 'khoTra'));
-  bot.action('dash_add_khach', (ctx) => openPicker(ctx, 'khachHang'));
+  bot.action('dash_add_kho', (ctx) => openPicker(ctx, 'khoTra', 'N'));
+  bot.action('dash_add_khach', (ctx) => openPicker(ctx, 'khachHang', 'N'));
+  bot.action('dash_add_xkho', (ctx) => openPicker(ctx, 'khoTra', 'X'));
+  bot.action('dash_add_xkhach', (ctx) => openPicker(ctx, 'khachHang', 'X'));
 
-  bot.action(/^(dkho|dkh)_p_(\d+)$/, async (ctx) => {
+  bot.action(/^(dkho|dkh|dxkho|dxkh)_p_(\d+)$/, async (ctx) => {
     const uid = String(ctx.from?.id || '');
     const prefix = ctx.match[1];
     const page = Number(ctx.match[2]);
     const st = wizardState.get(uid);
     if (!st?.items?.length) return ctx.answerCbQuery('Phiên đã hết hạn, bấm lại từ /menu');
     await ctx.answerCbQuery();
-    const { rows, safePage, totalPages } = buildOptionsKeyboard(st.items, page, prefix);
-    const title = st.fieldName === 'khoTra' ? '🏭 <b>CHỌN KHO TRẢ (ưu tiên gửi riêng):</b>' : '🏢 <b>CHỌN KHÁCH HÀNG:</b>';
+    const { rows, safePage, totalPages } = buildOptionsKeyboard(st.items, page, prefix, st.nhapXuat === 'X');
+    const nxLabel = st.nhapXuat === 'X' ? 'XUẤT' : 'NHẬP';
+    const title = st.fieldName === 'khoTra'
+      ? `🏭 <b>CHỌN KHO ${nxLabel} (ưu tiên):</b>`
+      : `🏢 <b>CHỌN KHÁCH HÀNG ${nxLabel}:</b>`;
     await ctx.editMessageText(
-      `${title}\n<i>Ngày ${st.targetYmd || ''} · Trang ${safePage + 1}/${totalPages} · Tổng ${st.items.length} mục (Hàng Nhập)</i>`,
+      `${title}\n<i>Hôm nay & Mai (${st.targetYmd || ''}) · Trang ${safePage + 1}/${totalPages} · Tổng ${st.items.length} mục</i>`,
       { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
     ).catch(() => undefined);
   });
 
-  bot.action(/^(dkho|dkh)_sel_(\d+)$/, async (ctx) => {
+  bot.action(/^(dkho|dkh|dxkho|dxkh)_sel_(\d+)$/, async (ctx) => {
     const uid = String(ctx.from?.id || '');
     const idx = Number(ctx.match[2]);
     const st = wizardState.get(uid);
@@ -257,11 +367,13 @@ export function registerDashboardActions(bot, deps) {
         );
       }
       st.selectedName = chosen.name;
+      st.selectedChuhang = chosen.chuhang || 'VSV';
       st.groups = groups;
       const { rows, safePage, totalPages } = buildGroupsKeyboard(groups, 0);
-      const kind = st.fieldName === 'khoTra' ? 'Kho trả' : 'Khách hàng';
+      const kind = st.fieldName === 'khoTra' ? 'Kho' : 'Khách hàng';
+      const nx = st.nhapXuat === 'X' ? 'HÀNG XUẤT' : 'HÀNG NHẬP';
       await ctx.editMessageText(
-        `✅ Đã chọn ${kind}: <b>${escapeHtml(chosen.name)}</b>\n\n💬 <b>CHỌN NHÓM ZALO ĐỂ GÁN:</b>\n<i>Trang ${safePage + 1}/${totalPages}</i>`,
+        `✅ [${nx}] Đã chọn ${kind}: <b>[${escapeHtml(st.selectedChuhang)}] ${escapeHtml(chosen.name)}</b>\n\n💬 <b>CHỌN NHÓM ZALO ĐỂ GÁN:</b>\n<i>Trang ${safePage + 1}/${totalPages}</i>`,
         { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
       ).catch(() => undefined);
     } catch (err) {
@@ -276,7 +388,7 @@ export function registerDashboardActions(bot, deps) {
     if (!st?.groups?.length) return ctx.answerCbQuery('Phiên đã hết hạn, bấm lại từ /menu');
     await ctx.answerCbQuery();
     const { rows, safePage, totalPages } = buildGroupsKeyboard(st.groups, page);
-    const kind = st.fieldName === 'khoTra' ? 'Kho trả' : 'Khách hàng';
+    const kind = st.fieldName === 'khoTra' ? 'Kho' : 'Khách hàng';
     await ctx.editMessageText(
       `✅ Đã chọn ${kind}: <b>${escapeHtml(st.selectedName)}</b>\n\n💬 <b>CHỌN NHÓM ZALO ĐỂ GÁN:</b>\n<i>Trang ${safePage + 1}/${totalPages}</i>`,
       { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
@@ -290,16 +402,20 @@ export function registerDashboardActions(bot, deps) {
     const grp = st?.groups?.[idx];
     if (!st?.selectedName || !grp) return ctx.answerCbQuery('Phiên đã hết hạn, bấm lại từ /menu');
 
+    const chuhang = st.selectedChuhang || 'VSV';
+    const nhapXuat = st.nhapXuat || 'N';
     const cfg = loadConfig();
     const matchIdx = cfg.customers.findIndex(
       (c) =>
-        c.chuhang.toUpperCase() === st.chuhang.toUpperCase() &&
+        (c.nhapXuat || 'N') === nhapXuat &&
+        c.chuhang.toUpperCase() === chuhang.toUpperCase() &&
         c.zaloId === grp.zaloId &&
         (c.filterField || 'khachHang') === st.fieldName &&
         (c.khachFilter || '').toLowerCase() === st.selectedName.toLowerCase()
     );
     const item = {
-      chuhang: st.chuhang,
+      nhapXuat,
+      chuhang,
       zaloId: grp.zaloId,
       zaloName: grp.name || grp.zaloId,
       khachFilter: st.selectedName,
@@ -308,16 +424,25 @@ export function registerDashboardActions(bot, deps) {
     };
     if (matchIdx >= 0) cfg.customers[matchIdx] = item;
     else cfg.customers.push(item);
+
+    // Neu them Hang Xuat -> kich hoat quet ngay o chu ky 5p ke tiep
+    if (nhapXuat === 'X' && cfg.xuatEnabled !== false) {
+      cfg.xuatNextCheckAt = Date.now() + 2000;
+    }
     saveConfig(cfg);
 
     await ctx.answerCbQuery('Đã lưu thành công!');
-    const tag = st.fieldName === 'khoTra' ? ' [Kho trả - Ưu tiên]' : ' [Khách hàng]';
-    const addMoreBtn = st.fieldName === 'khoTra'
-      ? Markup.button.callback('➕ Thêm Kho trả khác', 'dash_add_kho')
-      : Markup.button.callback('➕ Thêm Khách khác', 'dash_add_khach');
+    const nxTag = nhapXuat === 'X' ? '📤 HÀNG XUẤT' : '📥 HÀNG NHẬP';
+    const tag = st.fieldName === 'khoTra' ? ' [Kho - Ưu tiên]' : ' [Khách hàng]';
+    const addMoreBtn = nhapXuat === 'X'
+      ? Markup.button.callback('➕ Thêm Xuất khác', 'dash_add_xuat_type')
+      : (st.fieldName === 'khoTra'
+          ? Markup.button.callback('➕ Thêm Kho Nhập khác', 'dash_add_kho')
+          : Markup.button.callback('➕ Thêm Khách Nhập khác', 'dash_add_khach'));
 
     await ctx.editMessageText(
-      `🎉 <b>ĐÃ GÁN THÀNH CÔNG!</b>\n\n` +
+      `🎉 <b>ĐÃ GÁN THÀNH CÔNG (${nxTag})!</b>\n\n` +
+      `• Chủ hàng: <code>${escapeHtml(chuhang)}</code>\n` +
       `• Mục: <b>${escapeHtml(st.selectedName)}</b>${tag}\n` +
       `• Nhóm Zalo: <b>${escapeHtml(item.zaloName)}</b>\n` +
       `• Zalo ID: <code>${item.zaloId}</code>`,
@@ -344,7 +469,7 @@ export function registerDashboardActions(bot, deps) {
     }
     const { rows, safePage, totalPages } = buildManagerKeyboard(cfg, page);
     await ctx.editMessageText(
-      `👥 <b>QUẢN LÝ KHÁCH HÀNG / KHO</b> (Trang ${safePage + 1}/${totalPages})\n<i>Bấm tên để Bật/Tắt · Bấm 🗑 để Xóa</i>`,
+      `👥 <b>QUẢN LÝ NHẬP [N] & XUẤT [X]</b> (Trang ${safePage + 1}/${totalPages})\n<i>Bấm tên để Bật/Tắt · Bấm 🗑 để Xóa</i>`,
       { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
     ).catch(() => undefined);
   });
@@ -369,10 +494,11 @@ export function registerDashboardActions(bot, deps) {
     const item = cfg.customers[idx];
     if (!item) return ctx.answerCbQuery('Không tìm thấy');
     await ctx.answerCbQuery();
+    const nx = item.nhapXuat === 'X' ? '[XUẤT]' : '[NHẬP]';
     const tag = item.filterField === 'khoTra' ? ' [Kho]' : '';
     await ctx.editMessageText(
       `⚠️ <b>Xác nhận xóa mục #${idx + 1}?</b>\n\n` +
-      `• <b>${escapeHtml(item.khachFilter || item.chuhang)}${tag}</b>\n` +
+      `• ${nx} <b>[${escapeHtml(item.chuhang)}] ${escapeHtml(item.khachFilter || item.chuhang)}${tag}</b>\n` +
       `• Nhóm Zalo: ${escapeHtml(item.zaloName || item.zaloId)}`,
       {
         parse_mode: 'HTML',
@@ -401,7 +527,7 @@ export function registerDashboardActions(bot, deps) {
     }
     const { rows, safePage, totalPages } = buildManagerKeyboard(cfg, page);
     await ctx.editMessageText(
-      `👥 <b>QUẢN LÝ KHÁCH HÀNG / KHO</b> (Trang ${safePage + 1}/${totalPages})\n<i>Bấm tên để Bật/Tắt · Bấm 🗑 để Xóa</i>`,
+      `👥 <b>QUẢN LÝ NHẬP [N] & XUẤT [X]</b> (Trang ${safePage + 1}/${totalPages})\n<i>Bấm tên để Bật/Tắt · Bấm 🗑 để Xóa</i>`,
       { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
     ).catch(() => undefined);
   });

@@ -17,9 +17,11 @@ const ADMIN_IDS = new Set(
     .filter(Boolean)
 );
 const PUSH_URL = (process.env.LOCAL_PUSH_URL || 'http://127.0.0.1:3005').replace(/\/+$/, '');
+const XUAT_API_URL = 'https://huuhoanet.jaywoodstore.workers.dev/?refresh=1';
 const CONFIG_FILE = path.resolve('config.json');
 const SENT_FILE = path.resolve('sent.json');
-const RETRY_INTERVAL_MS = 15 * 60 * 1000; // 15 phut
+const RETRY_INTERVAL_MS = 15 * 60 * 1000; // 15 phut cho Hang Nhap (N)
+const XUAT_INTERVAL_MS = 5 * 60 * 1000;   // 5 phut cho Hang Xuat (X)
 
 function loadConfig() {
   if (!fs.existsSync(CONFIG_FILE)) {
@@ -29,12 +31,19 @@ function loadConfig() {
       lastRunDate: '',
       activeTargetDate: '',
       nextCheckAt: 0,
+      xuatEnabled: true,
+      xuatLoaiCont: "20'",
+      xuatNextCheckAt: 0,
       customers: []
     };
     fs.writeFileSync(CONFIG_FILE, JSON.stringify(init, null, 2));
     return init;
   }
-  return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+  const cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+  if (cfg.xuatEnabled === undefined) cfg.xuatEnabled = true;
+  if (!cfg.xuatLoaiCont) cfg.xuatLoaiCont = "20'";
+  if (cfg.xuatNextCheckAt === undefined) cfg.xuatNextCheckAt = 0;
+  return cfg;
 }
 
 function saveConfig(cfg) {
@@ -91,6 +100,112 @@ function isRowComplete(row) {
   const driver = String(row.tenTaiXe || '').trim();
   const phone = String(row.soDienThoai || '').trim();
   return Boolean(plate && driver && driver !== 'Chưa có thông tin' && phone);
+}
+
+function isXuatRowComplete(row) {
+  const plate = String(row.bienSoXe || '').trim();
+  const driver = String(row.tenTaiXe || '').trim();
+  const phone = String(row.soDienThoai || '').trim();
+  const soCont = String(row.soCont || '').trim();
+  const soSeal = String(row.soSeal || '').trim();
+  return Boolean(plate && driver && driver !== 'Chưa có thông tin' && phone && soCont && soSeal);
+}
+
+function formatYmdToDmy(ymd) {
+  const parts = String(ymd || '').split('-');
+  return parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0]}` : String(ymd || '');
+}
+
+function formatEmptyPickup(row) {
+  const noiLay = String(row.noiLayCont || '').trim();
+  const loai = String(row.loaiCont || '').trim();
+  if (noiLay && loai && !noiLay.includes(loai.replace("'", ''))) {
+    return `${noiLay} (${loai})`;
+  }
+  return noiLay || loai || 'Chưa rõ';
+}
+
+function formatXuatRow(row) {
+  const noiCapRong = row.noiLayCont || row.loaiCont ? formatEmptyPickup(row) : '';
+  const tenLaiXe = row.tenTaiXe && row.tenTaiXe !== 'Chưa có thông tin' ? row.tenTaiXe : '';
+  return [
+    `THÔNG TIN ĐÓNG HÀNG NGÀY ${formatYmdToDmy(row.ngayTraHang)}:`,
+    `- Khách hàng: ${row.khachHang || ''}`,
+    `- Kho ĐÓNG: ${row.khoTra || row.khachHang || ''}`,
+    `- Địa chỉ: ${row.diaChi || ''}`,
+    `- Số cont: ${row.soCont || ''}\t\t- Số seal: ${row.soSeal || ''}`,
+    `- Nơi cấp rỗng: ${noiCapRong}`,
+    `- Thời gian dự kiến tới kho: `,
+    `- Số xe: ${row.bienSoXe || ''}`,
+    `- Tên Lái Xe: ${tenLaiXe}`,
+    `- Số CMND: ${row.cccd || ''}     Nơi cấp: Cục QLHC & TTXH`,
+    `- Số GPLX: ${row.gplx || ''}           Nơi cấp:SỞ GTVT`,
+    `- SĐT: ${row.soDienThoai || ''}`
+  ].join('\n');
+}
+
+function matchXuatLoaiCont(row, loaiContFilter) {
+  const f = String(loaiContFilter || "20'").trim().toUpperCase();
+  if (!f || f === 'ALL') return true;
+  const val = String(row.loaiCont || '').trim().toUpperCase();
+  if (f.includes('20')) return val.includes('20');
+  if (f.includes('40')) return val.includes('40');
+  return val === f;
+}
+
+function getXuatTripKey(row) {
+  const id = String(row.idPo || '').trim();
+  if (id) return `X|${id}`;
+  return [
+    'X',
+    row.chuHang || '',
+    row.ngayTraHang || '',
+    row.chuyenTau || '',
+    row.khoTra || '',
+    row.khachHang || '',
+    row.diaChi || ''
+  ].join('|');
+}
+
+function getXuatDriverSig(row) {
+  return [
+    row.bienSoXe,
+    row.tenTaiXe,
+    row.soDienThoai,
+    row.soCont,
+    row.soSeal,
+    row.cccd,
+    row.gplx
+  ]
+    .map((v) => String(v || '').trim())
+    .join('|');
+}
+
+async function fetchXuatRows(targetDates, loaiContFilter = "20'") {
+  const dateSet = new Set(Array.isArray(targetDates) ? targetDates : [targetDates]);
+  const res = await fetch(XUAT_API_URL, { cache: 'no-store', signal: AbortSignal.timeout(20000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || 'API error');
+  return (data.rows || []).filter(
+    (r) =>
+      dateSet.has(String(r.ngayTraHang || '').trim()) &&
+      String(r.nhapXuat || '').trim().toUpperCase() === 'X' &&
+      matchXuatLoaiCont(r, loaiContFilter)
+  );
+}
+
+function filterXuatRowsForRule(allRows, c) {
+  let list = allRows;
+  const owner = String(c.chuhang || 'ALL').trim().toUpperCase();
+  if (owner && owner !== 'ALL') {
+    list = list.filter((r) => String(r.chuHang || '').trim().toUpperCase() === owner);
+  }
+  if (!c.khachFilter) return list;
+  const kw = c.khachFilter.toLowerCase();
+  return list.filter((r) =>
+    String((c.filterField === 'khoTra' ? r.khoTra : r.khachHang) || '').toLowerCase().includes(kw)
+  );
 }
 
 function getTripKey(c, row) {
@@ -172,7 +287,7 @@ async function runForCustomers(targetKey = null, forcedTargetYmd = null) {
     if (!sent[targetYmd]) sent[targetYmd] = {};
 
     const enabledAll = cfg.customers
-      .filter((c) => c.enabled !== false)
+      .filter((c) => c.enabled !== false && (c.nhapXuat || 'N') === 'N')
       .sort((a, b) => getRulePriority(a) - getRulePriority(b));
 
     const matchTarget = (c) => {
@@ -349,6 +464,192 @@ async function runForCustomers(targetKey = null, forcedTargetYmd = null) {
 
 process.on('unhandledRejection', (err) => console.error('[vsv-bot] UnhandledRejection:', err));
 
+let isXuatRunning = false;
+
+async function runXuatForCustomers(targetKey = null, forcedDates = null) {
+  if (isXuatRunning) {
+    return { text: '⏳ Luồng Hàng Xuất đang chạy, vui lòng đợi...', hasChanges: false, pendingTotal: -1 };
+  }
+  isXuatRunning = true;
+  try {
+    const cfg = loadConfig();
+    const sent = loadSent();
+    const { todayYmd, tomorrowYmd } = getVnNowParts();
+    const targetDates = Array.isArray(forcedDates) && forcedDates.length ? forcedDates : [todayYmd, tomorrowYmd];
+    for (const d of targetDates) {
+      if (!sent[d]) sent[d] = {};
+    }
+
+    const enabledAll = cfg.customers
+      .filter((c) => c.enabled !== false && c.nhapXuat === 'X')
+      .sort((a, b) => getRulePriority(a) - getRulePriority(b));
+
+    const matchTarget = (c) => {
+      if (!targetKey) return true;
+      const kw = targetKey.toUpperCase();
+      return c.chuhang.toUpperCase() === kw || String(c.khachFilter || '').toUpperCase().includes(kw);
+    };
+
+    if (!enabledAll.some(matchTarget)) {
+      return { text: '⚠️ Chưa có cấu hình Hàng Xuất (X) nào.', hasChanges: false, pendingTotal: 0 };
+    }
+
+    const allXuatRows = await fetchXuatRows(targetDates, cfg.xuatLoaiCont || "20'");
+    const claimedTrips = new Set();
+    const missingBlocks = [];
+    const changedBlocks = [];
+    const doneBlocks = [];
+    const emptyNames = [];
+    const errorBlocks = [];
+    let pendingTotal = 0;
+    let totalTripsAll = 0;
+    let totalSentAll = 0;
+    let totalMissingTrips = 0;
+    let doneTripSum = 0;
+    let totalChanges = 0;
+
+    for (const c of enabledAll) {
+      const ownerTag = c.chuhang && c.chuhang !== 'ALL' ? `[${c.chuhang}] ` : '';
+      const shortName = `${ownerTag}${c.khachFilter || 'Tất cả'}${c.filterField === 'khoTra' ? ' (Kho)' : ''}`;
+      const safeName = escapeHtml(shortName);
+
+      const matched = filterXuatRowsForRule(allXuatRows, c);
+      const rows = [];
+      for (const row of matched) {
+        const tKey = `${row.ngayTraHang}|${getXuatTripKey(row)}`;
+        if (claimedTrips.has(tKey)) continue;
+        claimedTrips.add(tKey);
+        rows.push(row);
+      }
+
+      if (!matchTarget(c)) continue;
+
+      try {
+        if (rows.length === 0) {
+          emptyNames.push(`• ${safeName}`);
+          continue;
+        }
+
+        let newlySent = 0;
+        let updatedSent = 0;
+        let alreadySent = 0;
+        let missingInfo = 0;
+        const missingItems = [];
+
+        for (const row of rows) {
+          const d = String(row.ngayTraHang || '').trim();
+          const rKey = `X|${c.zaloId}|${getXuatTripKey(row)}`;
+          const driverSig = getXuatDriverSig(row);
+          const prev = sent[d]?.[rKey];
+
+          if (prev && prev.sig === driverSig) {
+            alreadySent++;
+            continue;
+          }
+          if (!isXuatRowComplete(row)) {
+            missingInfo++;
+            const lbl = String(row.soCont || '').trim() || `PO:${row.idPo || '?'}`;
+            missingItems.push(`${lbl} (${d.slice(5)})`);
+            continue;
+          }
+
+          let prefix = '';
+          if (prev && prev.sig !== driverSig) {
+            if (prev.msgId != null) {
+              try {
+                await fetch(`${PUSH_URL}/recall`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  signal: AbortSignal.timeout(15000),
+                  body: JSON.stringify({
+                    zaloId: c.zaloId,
+                    type: 1,
+                    msgId: prev.msgId,
+                    cliMsgId: prev.cliMsgId || 0
+                  })
+                });
+              } catch {}
+            }
+            prefix = '🔄 CẬP NHẬT THAY ĐỔI THÔNG TIN ĐÓNG HÀNG:\n';
+          }
+
+          const text = prefix + formatXuatRow(row);
+          const r = await fetch(`${PUSH_URL}/send`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: AbortSignal.timeout(20000),
+            body: JSON.stringify({ zaloId: c.zaloId, type: 1, text })
+          });
+          const j = await r.json();
+          if (!j.ok) throw new Error(j.error || 'Push failed');
+
+          if (!sent[d]) sent[d] = {};
+          sent[d][rKey] = {
+            sig: driverSig,
+            msgId: j.msgId ?? null,
+            cliMsgId: j.cliMsgId ?? 0,
+            updatedAt: Date.now()
+          };
+          saveSent(sent);
+
+          if (prev) updatedSent++;
+          else newlySent++;
+          await new Promise((res) => setTimeout(res, cfg.delayMs || 1500));
+        }
+
+        const totalSentNow = alreadySent + newlySent + updatedSent;
+        totalTripsAll += rows.length;
+        totalSentAll += totalSentNow;
+        totalChanges += newlySent + updatedSent;
+        pendingTotal += missingInfo;
+
+        if (newlySent > 0 || updatedSent > 0) {
+          const parts = [];
+          if (newlySent > 0) parts.push(`<b>+${newlySent}</b> mới`);
+          if (updatedSent > 0) parts.push(`🔄 <b>${updatedSent}</b> cập nhật`);
+          changedBlocks.push(`• <b>${safeName}</b> — ${parts.join(' · ')} (<code>${totalSentNow}/${rows.length}</code>)`);
+        }
+
+        if (missingInfo > 0) {
+          totalMissingTrips += missingInfo;
+          const badges = missingItems.slice(0, 6).map((x) => `<code>${escapeHtml(x)}</code>`).join(', ');
+          const extra = missingItems.length > 6 ? ` <i>(+${missingItems.length - 6})</i>` : '';
+          missingBlocks.push(`• <b>${safeName}</b> — <code>${totalSentNow}/${rows.length}</code> (thiếu <b>${missingInfo}</b>)\n  └ ${badges}${extra}`);
+        } else {
+          doneTripSum += rows.length;
+          doneBlocks.push(`• <b>${safeName}</b> — <code>${totalSentNow}/${rows.length}</code>`);
+        }
+      } catch (err) {
+        pendingTotal++;
+        errorBlocks.push(`• <b>${safeName}</b>: <code>${escapeHtml(err.message)}</code>`);
+      }
+    }
+
+    const sections = [
+      `📤 <b>HÀNG XUẤT (${targetDates.join(' & ')} · Cont ${escapeHtml(cfg.xuatLoaiCont || "20'")})</b>\n<i>Tổng: <b>${totalTripsAll}</b> · Đã gửi: <b>${totalSentAll}</b> · Thiếu ĐK: <b>${totalMissingTrips}</b></i>`
+    ];
+    if (changedBlocks.length) {
+      sections.push(`🆕 <b>VỪA GỬI / CẬP NHẬT LƯỢT NÀY</b>\n<blockquote>${changedBlocks.join('\n')}</blockquote>`);
+    }
+    if (missingBlocks.length) {
+      sections.push(`⏳ <b>CHỜ ĐỦ 5 YẾU TỐ (${missingBlocks.length} khách · ${totalMissingTrips} chuyến)</b>\n<blockquote>${missingBlocks.join('\n')}</blockquote>`);
+    }
+    if (doneBlocks.length) {
+      sections.push(`✅ <b>ĐÃ GỬI ĐỦ (${doneBlocks.length} khách · ${doneTripSum} chuyến)</b>\n<blockquote expandable>${doneBlocks.join('\n')}</blockquote>`);
+    }
+    if (errorBlocks.length) {
+      sections.push(`❌ <b>LỖI (${errorBlocks.length})</b>\n<blockquote>${errorBlocks.join('\n')}</blockquote>`);
+    }
+    if (emptyNames.length) {
+      sections.push(`⚪ <b>KHÔNG CÓ CHUYẾN (${emptyNames.length} khách)</b>\n<blockquote expandable>${emptyNames.join('\n')}</blockquote>`);
+    }
+
+    return { text: sections.join('\n\n'), hasChanges: totalChanges > 0, pendingTotal };
+  } finally {
+    isXuatRunning = false;
+  }
+}
+
 const bot = new Telegraf(BOT_TOKEN);
 bot.catch((err) => console.error('[vsv-bot] Telegraf error:', err));
 
@@ -370,18 +671,15 @@ bot.use((ctx, next) => {
 
 bot.start((ctx) =>
   ctx.reply(
-    '🤖 Bot Kế Hoạch VSV → Zalo\n\n' +
+    '🤖 Bot Kế Hoạch VSV (Nhập + Xuất) → Zalo\n\n' +
       '• /menu - Mở bảng điều khiển nhanh\n' +
       '• /groups - Xem danh sách nhóm Zalo\n' +
-      '• /khach [ngày] [chuhang] - Xem khách hàng (Hàng Nhập N)\n' +
-      '• /kho [ngày] [chuhang] - Xem danh sách Kho trả (Hàng Nhập N)\n' +
-      '• /add <chuhang> <zaloId> [từ_khóa_khách] - Thêm rule theo khách\n' +
-      '• /addkho <chuhang> <zaloId> <từ_khóa_kho> - Thêm rule ưu tiên theo kho\n' +
-      '• /remove <STT hoặc chuhang> - Xóa rule\n' +
-      '• /list - Xem cấu hình & trạng thái hẹn giờ\n' +
-      '• /preview [homnay|ngaymai|ngaymot|YYYY-MM-DD] - Xem trước\n' +
-      '• /run [homnay|ngaymai|ngaymot|YYYY-MM-DD] [tên] - Gửi ngay\n' +
-      '• /settime <HH:MM> - Đổi giờ gửi tự động (mặc định 18:00)'
+      '• /preview [homnay|ngaymai|ngaymot] - Xem trước Hàng Nhập (N)\n' +
+      '• /run [homnay|ngaymai|ngaymot] [tên] - Gửi Hàng Nhập (N)\n' +
+      '• /previewx - Xem trước Hàng Xuất (X · 20\' · Nay+Mai)\n' +
+      '• /runx [homnay|ngaymai|tên] - Quét & gửi Hàng Xuất (X)\n' +
+      '• /list - Xem toàn bộ cấu hình Nhập & Xuất\n' +
+      '• /settime <HH:MM> - Đổi giờ gửi Hàng Nhập'
   )
 );
 
@@ -390,6 +688,7 @@ registerDashboardActions(bot, {
   saveConfig,
   getVnNowParts,
   runForCustomers,
+  runXuatForCustomers,
   pushUrl: PUSH_URL
 });
 
@@ -526,15 +825,17 @@ bot.command('list', (ctx) => {
   }
   const lines = cfg.customers.map((c, i) => {
     const state = c.enabled === false ? ' [TẮT]' : '';
+    const nx = c.nhapXuat === 'X' ? '[XUẤT]' : '[NHẬP]';
     const tag =
       c.filterField === 'khoTra'
         ? `[Kho: ${c.khachFilter}]`
         : c.khachFilter
           ? `[Khách: ${c.khachFilter}]`
           : '[Tất cả]';
-    return `${i + 1}. ${c.chuhang} ${tag}${state} → ${c.zaloName || c.zaloId} (${c.zaloId})`;
+    return `${i + 1}. ${nx} ${c.chuhang} ${tag}${state} → ${c.zaloName || c.zaloId} (${c.zaloId})`;
   });
-  ctx.reply(`⏰ Giờ chạy: ${cfg.schedule} (VN)\n🔄 ${retryInfo}\n\n${lines.join('\n')}`);
+  const xuatStatus = cfg.xuatEnabled !== false ? `BẬT (5p/lần · Cont ${cfg.xuatLoaiCont || "20'"})` : 'TẮT';
+  ctx.reply(`⏰ Nhập (N): ${cfg.schedule} (VN) | ${retryInfo}\n📤 Xuất (X): ${xuatStatus}\n\n${lines.join('\n')}`);
 });
 
 bot.command('preview', async (ctx) => {
@@ -544,7 +845,7 @@ bot.command('preview', async (ctx) => {
   const cfg = loadConfig();
   const sent = loadSent();
   const enabledAll = cfg.customers
-    .filter((c) => c.enabled !== false)
+    .filter((c) => c.enabled !== false && (c.nhapXuat || 'N') === 'N')
     .sort((a, b) => getRulePriority(a) - getRulePriority(b));
   if (!enabledAll.length) return ctx.reply('Chưa có cấu hình nào. Dùng /khach VSV để xem danh sách khách.');
 
@@ -647,6 +948,104 @@ bot.command('run', async (ctx) => {
   ctx.reply(`📦 <b>KẾT QUẢ GỬI (${res.targetYmd || targetYmd})</b>\n\n${res.text}`, { parse_mode: 'HTML' });
 });
 
+bot.command('previewx', async (ctx) => {
+  const args = ctx.message.text.trim().split(/\s+/).slice(1);
+  const { dateYmd } = parseDateArg(args[0]);
+  const { todayYmd, tomorrowYmd } = getVnNowParts();
+  const targetDates = dateYmd ? [dateYmd] : [todayYmd, tomorrowYmd];
+  const cfg = loadConfig();
+  const sent = loadSent();
+  const enabledAll = cfg.customers
+    .filter((c) => c.enabled !== false && c.nhapXuat === 'X')
+    .sort((a, b) => getRulePriority(a) - getRulePriority(b));
+  if (!enabledAll.length) {
+    return ctx.reply('Chưa có cấu hình Hàng Xuất (X) nào. Mở /menu → ➕ Thêm Xuất để thêm.');
+  }
+
+  try {
+    const allXuatRows = await fetchXuatRows(targetDates, cfg.xuatLoaiCont || "20'");
+    const claimedTrips = new Set();
+    const pendingBlocks = [];
+    const doneBlocks = [];
+    const emptyNames = [];
+    let totalTrips = 0;
+    let totalSent = 0;
+    let totalReady = 0;
+    let totalMissing = 0;
+    let doneTripSum = 0;
+
+    for (const c of enabledAll) {
+      const ownerTag = c.chuhang && c.chuhang !== 'ALL' ? `[${c.chuhang}] ` : '';
+      const safeName = escapeHtml(`${ownerTag}${c.khachFilter || 'Tất cả'}${c.filterField === 'khoTra' ? ' (Kho)' : ''}`);
+      const matched = filterXuatRowsForRule(allXuatRows, c);
+      const rows = [];
+      for (const r of matched) {
+        const tKey = `${r.ngayTraHang}|${getXuatTripKey(r)}`;
+        if (claimedTrips.has(tKey)) continue;
+        claimedTrips.add(tKey);
+        rows.push(r);
+      }
+      if (!rows.length) {
+        emptyNames.push(`• ${safeName}`);
+        continue;
+      }
+      let daGui = 0, sanSang = 0, thieu = 0;
+      const missingItems = [];
+      for (const r of rows) {
+        const d = String(r.ngayTraHang || '').trim();
+        const rKey = `X|${c.zaloId}|${getXuatTripKey(r)}`;
+        if (sent[d]?.[rKey]) daGui++;
+        else if (isXuatRowComplete(r)) sanSang++;
+        else {
+          thieu++;
+          missingItems.push(`${String(r.soCont || '').trim() || `PO:${r.idPo || '?'}`} (${d.slice(5)})`);
+        }
+      }
+      totalTrips += rows.length;
+      totalSent += daGui;
+      totalReady += sanSang;
+      totalMissing += thieu;
+
+      if (sanSang > 0 || thieu > 0) {
+        const badges = [];
+        if (sanSang > 0) badges.push(`sẵn sàng <b>${sanSang}</b>`);
+        if (thieu > 0) badges.push(`thiếu ĐK <b>${thieu}</b>`);
+        let line = `• <b>${safeName}</b> — <code>${daGui}/${rows.length}</code> (${badges.join(' · ')})`;
+        if (missingItems.length) {
+          const contBadges = missingItems.slice(0, 6).map((x) => `<code>${escapeHtml(x)}</code>`).join(', ');
+          const extra = missingItems.length > 6 ? ` <i>(+${missingItems.length - 6})</i>` : '';
+          line += `\n  └ ${contBadges}${extra}`;
+        }
+        pendingBlocks.push(line);
+      } else {
+        doneTripSum += rows.length;
+        doneBlocks.push(`• <b>${safeName}</b> — <code>${daGui}/${rows.length}</code>`);
+      }
+    }
+
+    const sections = [
+      `📤 <b>XEM TRƯỚC HÀNG XUẤT (${targetDates.join(' & ')} · Cont ${escapeHtml(cfg.xuatLoaiCont || "20'")})</b>\n<i>Tổng: <b>${totalTrips}</b> · Đã gửi: <b>${totalSent}</b> · Sẵn sàng: <b>${totalReady}</b> · Thiếu ĐK: <b>${totalMissing}</b></i>`
+    ];
+    if (pendingBlocks.length) sections.push(`⏳ <b>CHỜ ĐỦ 5 YẾU TỐ (${pendingBlocks.length} khách)</b>\n<blockquote>${pendingBlocks.join('\n')}</blockquote>`);
+    if (doneBlocks.length) sections.push(`✅ <b>ĐÃ GỬI ĐỦ (${doneBlocks.length} khách · ${doneTripSum} chuyến)</b>\n<blockquote expandable>${doneBlocks.join('\n')}</blockquote>`);
+    if (emptyNames.length) sections.push(`⚪ <b>KHÔNG CÓ CHUYẾN (${emptyNames.length} khách)</b>\n<blockquote expandable>${emptyNames.join('\n')}</blockquote>`);
+    ctx.reply(sections.join('\n\n'), { parse_mode: 'HTML' });
+  } catch (err) {
+    ctx.reply(`❌ Lỗi xem trước Hàng Xuất: ${err.message}`);
+  }
+});
+
+bot.command('runx', async (ctx) => {
+  const args = ctx.message.text.trim().split(/\s+/).slice(1);
+  const { dateYmd, consumed } = parseDateArg(args[0]);
+  const { todayYmd, tomorrowYmd } = getVnNowParts();
+  const targetDates = dateYmd ? [dateYmd] : [todayYmd, tomorrowYmd];
+  const targetKey = (consumed ? args.slice(1) : args).join(' ').trim() || null;
+  await ctx.reply(`⏳ Đang quét Hàng Xuất (X · Cont 20') ngày <code>${targetDates.join(' & ')}</code>...`, { parse_mode: 'HTML' });
+  const res = await runXuatForCustomers(targetKey, targetDates);
+  ctx.reply(res.text, { parse_mode: 'HTML' });
+});
+
 bot.command('settime', (ctx) => {
   const parts = ctx.message.text.trim().split(/\s+/);
   if (!/^\d{2}:\d{2}$/.test(parts[1] || '')) return ctx.reply('Cú pháp: /settime 18:00');
@@ -723,6 +1122,20 @@ setInterval(async () => {
         notifyAdmins(
           `🔄 <b>KIỂM TRA BỔ SUNG (${targetYmd})</b>\n\n${res.text}\n\n🎉 <b>Đã gửi đủ toàn bộ các chuyến cho tất cả khách hàng!</b>`
         );
+      }
+    }
+
+    // Luong Hang Xuat (X): quet ngam moi 5 phut cho Ca Hom Nay + Ngay Mai
+    const latestCfg = loadConfig();
+    const hasXuatRules = latestCfg.customers.some((c) => c.enabled !== false && c.nhapXuat === 'X');
+    if (latestCfg.xuatEnabled !== false && hasXuatRules && now >= (latestCfg.xuatNextCheckAt || 0)) {
+      latestCfg.xuatNextCheckAt = Date.now() + XUAT_INTERVAL_MS;
+      saveConfig(latestCfg);
+
+      console.log(`[vsv-bot] Running 5m Export (X) scan for ${todayYmd} & ${tomorrowYmd}`);
+      const xRes = await runXuatForCustomers(null, [todayYmd, tomorrowYmd]);
+      if (xRes.hasChanges) {
+        notifyAdmins(`📤 <b>CẬP NHẬT HÀNG XUẤT (Tự động 5p)</b>\n\n${xRes.text}`);
       }
     }
   } catch (err) {
