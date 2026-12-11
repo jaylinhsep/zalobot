@@ -3,7 +3,21 @@ import { Markup } from 'telegraf';
 const PAGE_SIZE = 8;
 const MGR_PAGE_SIZE = 8;
 const XUAT_API_URL = 'https://huuhoanet.jaywoodstore.workers.dev/?refresh=1';
+const XUAT_40_START_DATE = '2026-12-12';
 const wizardState = new Map();
+
+function matchXuatPickerRow(r, loaiContFilter = "20' + 40'VS") {
+  const f = String(loaiContFilter || "20' + 40'VS").toUpperCase();
+  if (f === 'ALL') return true;
+  const lc = String(r.loaiCont || '').toUpperCase();
+  const ngay = String(r.ngayTraHang || '').trim();
+  const dvv = String(r.donViVc || '').trim().toUpperCase();
+  if (lc.includes('20')) return true;
+  if (lc.includes('40') && f.includes('40')) {
+    return ngay >= XUAT_40_START_DATE && dvv === 'VIETSUN';
+  }
+  return false;
+}
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -33,21 +47,18 @@ async function fetchFieldOptions(chuhang, fieldName, targetDates) {
     .map(([name, count]) => ({ name, count, chuhang }));
 }
 
-async function fetchXuatFieldOptions(fieldName, targetDates, loaiContFilter = "20'") {
+async function fetchXuatFieldOptions(fieldName, targetDates, loaiContFilter = "20' + 40'VS") {
   const dateSet = new Set(Array.isArray(targetDates) ? targetDates : [targetDates]);
   const res = await fetch(XUAT_API_URL, { cache: 'no-store', signal: AbortSignal.timeout(20000) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = await res.json();
   if (!data.ok) throw new Error(data.error || 'API error');
 
-  const f = String(loaiContFilter || "20'").toUpperCase();
   const counts = new Map();
   for (const r of data.rows || []) {
     if (!dateSet.has(String(r.ngayTraHang || '').trim())) continue;
     if (String(r.nhapXuat || '').trim().toUpperCase() !== 'X') continue;
-    const lc = String(r.loaiCont || '').toUpperCase();
-    if (f.includes('20') && !lc.includes('20')) continue;
-    if (f.includes('40') && !lc.includes('40')) continue;
+    if (!matchXuatPickerRow(r, loaiContFilter)) continue;
 
     const owner = String(r.chuHang || 'ALL').trim().toUpperCase();
     const val = String(r[fieldName] || '').trim();
@@ -62,14 +73,13 @@ async function fetchXuatFieldOptions(fieldName, targetDates, loaiContFilter = "2
   );
 }
 
-async function fetchXuatOwnerOptions(targetDates, loaiContFilter = "20'") {
+async function fetchXuatOwnerOptions(targetDates, loaiContFilter = "20' + 40'VS") {
   const dateSet = new Set(Array.isArray(targetDates) ? targetDates : [targetDates]);
   const res = await fetch(XUAT_API_URL, { cache: 'no-store', signal: AbortSignal.timeout(20000) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = await res.json();
   if (!data.ok) throw new Error(data.error || 'API error');
 
-  const f = String(loaiContFilter || "20'").toUpperCase();
   const counts = new Map();
   for (const own of Array.isArray(data.owners) ? data.owners : []) {
     const key = String(own || '').trim().toUpperCase();
@@ -80,9 +90,7 @@ async function fetchXuatOwnerOptions(targetDates, loaiContFilter = "20'") {
     if (owner && !counts.has(owner)) counts.set(owner, 0);
     if (!dateSet.has(String(r.ngayTraHang || '').trim())) continue;
     if (String(r.nhapXuat || '').trim().toUpperCase() !== 'X') continue;
-    const lc = String(r.loaiCont || '').toUpperCase();
-    if (f.includes('20') && !lc.includes('20')) continue;
-    if (f.includes('40') && !lc.includes('40')) continue;
+    if (!matchXuatPickerRow(r, loaiContFilter)) continue;
     if (owner) counts.set(owner, (counts.get(owner) || 0) + 1);
   }
   const list = [...counts.entries()]
@@ -306,7 +314,7 @@ export function registerDashboardActions(bot, deps) {
   bot.action('dash_add_xuat_type', async (ctx) => {
     await ctx.answerCbQuery();
     await ctx.editMessageText(
-      '📤 <b>THÊM CẤU HÌNH HÀNG XUẤT (Cont 20\')</b>\nChọn cách lọc muốn thêm (ưu tiên: Kho → Khách → Chủ hàng):',
+      '📤 <b>THÊM CẤU HÌNH HÀNG XUẤT (Cont 20\' + 40\' VS)</b>\nChọn cách lọc muốn thêm (ưu tiên: Kho → Khách → Chủ hàng):',
       {
         parse_mode: 'HTML',
         ...Markup.inlineKeyboard([

@@ -32,7 +32,7 @@ function loadConfig() {
       activeTargetDate: '',
       nextCheckAt: 0,
       xuatEnabled: true,
-      xuatLoaiCont: "20'",
+      xuatLoaiCont: "20' + 40'VS",
       xuatNextCheckAt: 0,
       xuatReportChatId: '',
       xuatReportThreadId: 0,
@@ -44,7 +44,7 @@ function loadConfig() {
   }
   const cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
   if (cfg.xuatEnabled === undefined) cfg.xuatEnabled = true;
-  if (!cfg.xuatLoaiCont) cfg.xuatLoaiCont = "20'";
+  if (!cfg.xuatLoaiCont || cfg.xuatLoaiCont === "20'") cfg.xuatLoaiCont = "20' + 40'VS";
   if (cfg.xuatNextCheckAt === undefined) cfg.xuatNextCheckAt = 0;
   if (cfg.xuatReportChatId === undefined) cfg.xuatReportChatId = '';
   if (cfg.xuatReportThreadId === undefined) cfg.xuatReportThreadId = 0;
@@ -150,13 +150,19 @@ function formatXuatRow(row) {
   ].join('\n');
 }
 
+const XUAT_40_START_DATE = '2026-12-12';
+
 function matchXuatLoaiCont(row, loaiContFilter) {
-  const f = String(loaiContFilter || "20'").trim().toUpperCase();
-  if (!f || f === 'ALL') return true;
+  const f = String(loaiContFilter || "20' + 40'VS").trim().toUpperCase();
+  if (f === 'ALL') return true;
   const val = String(row.loaiCont || '').trim().toUpperCase();
-  if (f.includes('20')) return val.includes('20');
-  if (f.includes('40')) return val.includes('40');
-  return val === f;
+  const ngay = String(row.ngayTraHang || '').trim();
+  const dvv = String(row.donViVc || '').trim().toUpperCase();
+  if (val.includes('20')) return true;
+  if (val.includes('40') && f.includes('40')) {
+    return ngay >= XUAT_40_START_DATE && dvv === 'VIETSUN';
+  }
+  return false;
 }
 
 function getXuatTripKey(row) {
