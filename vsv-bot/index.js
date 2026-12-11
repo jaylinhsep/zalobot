@@ -114,7 +114,18 @@ function isXuatRowComplete(row) {
   const phone = String(row.soDienThoai || '').trim();
   const soCont = String(row.soCont || '').trim();
   const soSeal = String(row.soSeal || '').trim();
-  return Boolean(plate && driver && driver !== 'Chưa có thông tin' && phone && soCont && soSeal);
+  if (!(plate && driver && driver !== 'Chưa có thông tin' && phone && soCont && soSeal)) {
+    return false;
+  }
+  const dvv = String(row.donViVc || '').trim().toUpperCase();
+  if (dvv === 'VIETSUN') {
+    const cccd = String(row.cccd || '').trim();
+    const gplx = String(row.gplx || '').trim();
+    if (!cccd || cccd === 'Chưa có thông tin' || !gplx || gplx === 'Chưa có thông tin') {
+      return false;
+    }
+  }
+  return true;
 }
 
 function formatYmdToDmy(ymd) {
@@ -315,6 +326,32 @@ function escapeHtml(str) {
     .replace(/>/g, '&gt;');
 }
 
+async function recallZaloMessage(zaloId, prev) {
+  if (!prev || prev.msgId == null) {
+    return { ok: false, skipped: true, error: 'missing_msg_id' };
+  }
+  try {
+    const r = await fetch(`${PUSH_URL}/recall`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(15000),
+      body: JSON.stringify({
+        zaloId,
+        type: 1,
+        msgId: prev.msgId,
+        cliMsgId: prev.cliMsgId || 0
+      })
+    });
+    const j = await r.json().catch(() => ({ ok: r.ok }));
+    if (!r.ok || !j.ok) {
+      return { ok: false, skipped: false, error: j.error || `HTTP ${r.status}` };
+    }
+    return { ok: true, skipped: false };
+  } catch (err) {
+    return { ok: false, skipped: false, error: err.message };
+  }
+}
+
 function getRowKey(c, row) {
   return `${c.zaloId}|${getTripKey(c, row)}`;
 }
@@ -442,21 +479,7 @@ async function runForCustomers(targetKey = null, forcedTargetYmd = null) {
 
           let prefix = '';
           if (prev && prev.sig !== driverSig) {
-            if (prev.msgId != null) {
-              try {
-                await fetch(`${PUSH_URL}/recall`, {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  signal: AbortSignal.timeout(15000),
-                  body: JSON.stringify({
-                    zaloId: c.zaloId,
-                    type: 1,
-                    msgId: prev.msgId,
-                    cliMsgId: prev.cliMsgId || 0
-                  })
-                });
-              } catch {}
-            }
+            await recallZaloMessage(c.zaloId, prev);
             prefix = '🔄 CẬP NHẬT THÔNG TIN TÀI XẾ:\n';
           }
 
@@ -570,7 +593,7 @@ function buildXuatDaySection(dayYmd, dayStats, vnParts, isPreview = false) {
   }
   if (dayStats.pendingLines.length) {
     if (quoteLines.length) quoteLines.push('');
-    const title = isPreview ? '⏳ <b>Chờ gửi / Thiếu ĐK:</b>' : '⏳ <b>Còn thiếu 5 yếu tố:</b>';
+    const title = isPreview ? '⏳ <b>Chờ gửi / Thiếu ĐK:</b>' : '⏳ <b>Thiếu ĐK gửi:</b>';
     quoteLines.push(title);
     quoteLines.push(...dayStats.pendingLines);
   }
@@ -672,6 +695,7 @@ async function runXuatForCustomers(targetKey = null, forcedDates = null) {
 
           let newlySent = 0;
           let updatedSent = 0;
+          let recalledSent = 0;
           let alreadySent = 0;
           let missingInfo = 0;
           const missingItems = [];
@@ -682,35 +706,34 @@ async function runXuatForCustomers(targetKey = null, forcedDates = null) {
             const driverSig = getXuatDriverSig(row);
             const prev = sent[d]?.[rKey];
 
+            if (!isXuatRowComplete(row)) {
+              const lbl = String(row.soCont || '').trim() || `PO:${row.idPo || '?'}`;
+              if (prev) {
+                const recallRes = await recallZaloMessage(c.zaloId, prev);
+                delete sent[d][rKey];
+                saveSent(sent);
+                recalledSent++;
+                if (recallRes.ok) {
+                  updateNotes.push(`⏪ Thu hồi ${lbl} (thiếu ĐK)`);
+                  await new Promise((res) => setTimeout(res, 500));
+                } else {
+                  updateNotes.push(`⚠️ ${lbl}: chưa thu hồi được trên Zalo, đưa về chờ đủ ĐK`);
+                }
+              }
+              missingInfo++;
+              missingItems.push(lbl);
+              continue;
+            }
+
             const changeLabels = prev ? buildXuatChangeLabels(prev, row) : [];
             if (prev && changeLabels.length === 0) {
               alreadySent++;
               continue;
             }
-            if (!isXuatRowComplete(row)) {
-              missingInfo++;
-              const lbl = String(row.soCont || '').trim() || `PO:${row.idPo || '?'}`;
-              missingItems.push(lbl);
-              continue;
-            }
 
             let prefix = '';
             if (prev && changeLabels.length > 0) {
-              if (prev.msgId != null) {
-                try {
-                  await fetch(`${PUSH_URL}/recall`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    signal: AbortSignal.timeout(15000),
-                    body: JSON.stringify({
-                      zaloId: c.zaloId,
-                      type: 1,
-                      msgId: prev.msgId,
-                      cliMsgId: prev.cliMsgId || 0
-                    })
-                  });
-                } catch {}
-              }
+              await recallZaloMessage(c.zaloId, prev);
               const note = changeLabels.join(' / ');
               prefix = `🔄 ${note}:\n`;
               updateNotes.push(`${row.soCont || row.idPo}: ${note}`);
@@ -748,16 +771,17 @@ async function runXuatForCustomers(targetKey = null, forcedDates = null) {
           grandTotal += rows.length;
           grandSent += totalSentNow;
           grandMissing += missingInfo;
-          totalChanges += newlySent + updatedSent;
+          totalChanges += newlySent + updatedSent + recalledSent;
           pendingTotal += missingInfo;
 
-          if (newlySent > 0 || updatedSent > 0) {
+          if (newlySent > 0 || updatedSent > 0 || recalledSent > 0) {
             const parts = [];
             if (newlySent > 0) parts.push(`<b>+${newlySent}</b> mới`);
             if (updatedSent > 0) parts.push(`🔄 <b>${updatedSent}</b> cập nhật`);
+            if (recalledSent > 0) parts.push(`⏪ <b>${recalledSent}</b> thu hồi`);
             let line = `• <b>${safeName}</b> — ${parts.join(' · ')} (<code>${totalSentNow}/${rows.length}</code>)`;
             if (updateNotes.length) {
-              line += `\n  └ <i>${escapeHtml(updateNotes.slice(0, 3).join('; '))}</i>`;
+              line += `\n  └ <i>${escapeHtml(updateNotes.slice(0, 4).join('; '))}</i>`;
             }
             ds.changedLines.push(line);
           }
@@ -1146,11 +1170,13 @@ bot.command('previewx', async (ctx) => {
         const missingItems = [];
         for (const r of rows) {
           const rKey = `X|${c.zaloId}|${getXuatTripKey(r)}`;
-          if (sent[d]?.[rKey]) daGui++;
+          const wasSent = Boolean(sent[d]?.[rKey]);
+          if (wasSent && isXuatRowComplete(r)) daGui++;
           else if (isXuatRowComplete(r)) sanSang++;
           else {
             thieu++;
-            missingItems.push(String(r.soCont || '').trim() || `PO:${r.idPo || '?'}`);
+            const lbl = String(r.soCont || '').trim() || `PO:${r.idPo || '?'}`;
+            missingItems.push(wasSent ? `${lbl} (thu hồi)` : lbl);
           }
         }
         ds.total += rows.length;
