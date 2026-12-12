@@ -6,17 +6,51 @@ const XUAT_API_URL = 'https://huuhoanet.jaywoodstore.workers.dev/?refresh=1';
 const XUAT_40_START_DATE = '2026-12-12';
 const wizardState = new Map();
 
-function matchXuatPickerRow(r, loaiContFilter = "20' + 40'VS") {
-  const f = String(loaiContFilter || "20' + 40'VS").toUpperCase();
-  if (f === 'ALL') return true;
-  const lc = String(r.loaiCont || '').toUpperCase();
+export function getXuatFilters(cfg) {
+  const f = cfg?.xuatFilters;
+  if (f && typeof f === 'object') {
+    return {
+      vendor20: f.vendor20 !== false,
+      vietsun20: f.vietsun20 !== false,
+      vendor40: Boolean(f.vendor40),
+      vietsun40: f.vietsun40 !== false
+    };
+  }
+  const legacy = String(cfg?.xuatLoaiCont || "20' + 40'VS").toUpperCase();
+  if (legacy === 'ALL') {
+    return { vendor20: true, vietsun20: true, vendor40: true, vietsun40: true };
+  }
+  return {
+    vendor20: true,
+    vietsun20: true,
+    vendor40: false,
+    vietsun40: legacy.includes('40')
+  };
+}
+
+export function matchXuatFilters(r, cfg) {
+  const filters = getXuatFilters(cfg);
+  const lc = String(r.loaiCont || '').trim().toUpperCase();
   const ngay = String(r.ngayTraHang || '').trim();
-  const dvv = String(r.donViVc || '').trim().toUpperCase();
-  if (lc.includes('20')) return true;
-  if (lc.includes('40') && f.includes('40')) {
-    return ngay >= XUAT_40_START_DATE && dvv === 'VIETSUN';
+  const isVietsun = String(r.donViVc || '').trim().toUpperCase() === 'VIETSUN';
+  if (lc.includes('20')) {
+    return isVietsun ? filters.vietsun20 : filters.vendor20;
+  }
+  if (lc.includes('40')) {
+    if (ngay && ngay < XUAT_40_START_DATE) return false;
+    return isVietsun ? filters.vietsun40 : filters.vendor40;
   }
   return false;
+}
+
+export function formatXuatFilterSummary(cfg) {
+  const f = getXuatFilters(cfg);
+  const on = [];
+  if (f.vendor20) on.push("Vendor 20'");
+  if (f.vietsun20) on.push("VS 20'");
+  if (f.vendor40) on.push("Vendor 40'");
+  if (f.vietsun40) on.push("VS 40'");
+  return on.length ? on.join(' · ') : 'Đang tắt tất cả';
 }
 
 function escapeHtml(str) {
@@ -47,7 +81,7 @@ async function fetchFieldOptions(chuhang, fieldName, targetDates) {
     .map(([name, count]) => ({ name, count, chuhang }));
 }
 
-async function fetchXuatFieldOptions(fieldName, targetDates, loaiContFilter = "20' + 40'VS") {
+async function fetchXuatFieldOptions(fieldName, targetDates, cfg) {
   const dateSet = new Set(Array.isArray(targetDates) ? targetDates : [targetDates]);
   const res = await fetch(XUAT_API_URL, { cache: 'no-store', signal: AbortSignal.timeout(20000) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -58,7 +92,7 @@ async function fetchXuatFieldOptions(fieldName, targetDates, loaiContFilter = "2
   for (const r of data.rows || []) {
     if (!dateSet.has(String(r.ngayTraHang || '').trim())) continue;
     if (String(r.nhapXuat || '').trim().toUpperCase() !== 'X') continue;
-    if (!matchXuatPickerRow(r, loaiContFilter)) continue;
+    if (!matchXuatFilters(r, cfg)) continue;
 
     const owner = String(r.chuHang || 'ALL').trim().toUpperCase();
     const val = String(r[fieldName] || '').trim();
@@ -73,7 +107,7 @@ async function fetchXuatFieldOptions(fieldName, targetDates, loaiContFilter = "2
   );
 }
 
-async function fetchXuatOwnerOptions(targetDates, loaiContFilter = "20' + 40'VS") {
+async function fetchXuatOwnerOptions(targetDates, cfg) {
   const dateSet = new Set(Array.isArray(targetDates) ? targetDates : [targetDates]);
   const res = await fetch(XUAT_API_URL, { cache: 'no-store', signal: AbortSignal.timeout(20000) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -90,7 +124,7 @@ async function fetchXuatOwnerOptions(targetDates, loaiContFilter = "20' + 40'VS"
     if (owner && !counts.has(owner)) counts.set(owner, 0);
     if (!dateSet.has(String(r.ngayTraHang || '').trim())) continue;
     if (String(r.nhapXuat || '').trim().toUpperCase() !== 'X') continue;
-    if (!matchXuatPickerRow(r, loaiContFilter)) continue;
+    if (!matchXuatFilters(r, cfg)) continue;
     if (owner) counts.set(owner, (counts.get(owner) || 0) + 1);
   }
   const list = [...counts.entries()]
@@ -111,8 +145,6 @@ async function fetchZaloGroups(pushUrl) {
 export function buildDashboardMessage(cfg, vnParts) {
   const nhapAll = cfg.customers.filter((c) => (c.nhapXuat || 'N') === 'N');
   const nhapOn = nhapAll.filter((c) => c.enabled !== false).length;
-  const xuatAll = cfg.customers.filter((c) => c.nhapXuat === 'X');
-  const xuatOn = xuatAll.filter((c) => c.enabled !== false).length;
 
   let nhapStatus = '⚪ Đang nghỉ';
   let watchLine = 'Không';
@@ -126,10 +158,48 @@ export function buildDashboardMessage(cfg, vnParts) {
     watchLine = cfg.activeTargetDate;
   }
 
+  const text = [
+    '📥 <b>BẢNG ĐIỀU KHIỂN HÀNG NHẬP (N)</b>',
+    `• Hôm nay: <code>${vnParts.todayYmd}</code> | Mai: <code>${vnParts.tomorrowYmd}</code>`,
+    `• Giờ tự động: <code>${cfg.schedule}</code> (VN) | Lặp: <code>15p</code>`,
+    `• Trạng thái: ${nhapStatus}`,
+    `• Đang theo dõi: <b>${watchLine}</b> · Khách bật: <b>${nhapOn}/${nhapAll.length}</b>`,
+    '<i>(Gõ /menux để mở bảng điều khiển Hàng Xuất)</i>'
+  ].join('\n');
+
+  const keyboard = Markup.inlineKeyboard([
+    [
+      Markup.button.callback('🔍 Quét ngày mai', 'dash_scan_tomorrow'),
+      Markup.button.callback('📅 Quét hôm nay', 'dash_scan_today')
+    ],
+    [
+      Markup.button.callback('➕ Thêm Kho trả PO', 'dash_add_kho'),
+      Markup.button.callback('➕ Thêm Khách hàng', 'dash_add_khach')
+    ],
+    [
+      Markup.button.callback('👥 Quản lý / Xóa khách Nhập', 'dash_mgr_N_0')
+    ],
+    [
+      Markup.button.callback('⏹ Dừng lặp 15p', 'dash_stop_loop'),
+      Markup.button.callback('🔄 Làm mới', 'dash_refresh')
+    ],
+    [
+      Markup.button.callback('📤 Sang Menu Hàng Xuất (/menux)', 'dash_open_menux')
+    ]
+  ]);
+
+  return { text, extra: { parse_mode: 'HTML', ...keyboard } };
+}
+
+export function buildExportDashboardMessage(cfg, vnParts) {
+  const xuatAll = cfg.customers.filter((c) => c.nhapXuat === 'X');
+  const xuatOn = xuatAll.filter((c) => c.enabled !== false).length;
+  const f = getXuatFilters(cfg);
+
   let xuatStatus = '⚪ Đang tắt';
   if (cfg.xuatEnabled !== false) {
     if (xuatOn === 0) {
-      xuatStatus = '🟡 Bật (chưa có khách Xuất)';
+      xuatStatus = '🟡 Bật (chưa có cấu hình Xuất)';
     } else if (cfg.xuatNextCheckAt > 0) {
       const xTime = new Intl.DateTimeFormat('vi-VN', {
         timeZone: 'Asia/Ho_Chi_Minh',
@@ -143,54 +213,58 @@ export function buildDashboardMessage(cfg, vnParts) {
   }
 
   const xuatTarget = cfg.xuatReportChatId
-    ? ` · Nhóm BC: <b>${escapeHtml(cfg.xuatReportChatTitle || cfg.xuatReportChatId)}</b>`
-    : ' · Nhóm BC: <i>Admin</i>';
+    ? `<b>${escapeHtml(cfg.xuatReportChatTitle || cfg.xuatReportChatId)}</b>`
+    : '<i>Admin</i>';
   const skipTodayNote =
-    cfg.xuatSkipDate === vnParts.todayYmd ? ` · <i>Đang tắt quét Hôm nay</i>` : '';
+    cfg.xuatSkipDate === vnParts.todayYmd ? ' · 🚫 <i>Đang tắt quét Hôm nay</i>' : '';
 
   const text = [
-    '🎛 <b>BẢNG ĐIỀU KHIỂN VSV-BOT</b>',
+    '📤 <b>BẢNG ĐIỀU KHIỂN HÀNG XUẤT (X)</b>',
     `• Hôm nay: <code>${vnParts.todayYmd}</code> | Mai: <code>${vnParts.tomorrowYmd}</code>`,
-    `• 📥 <b>Nhập (N):</b> <code>${cfg.schedule}</code> · ${nhapStatus} (theo dõi: <b>${watchLine}</b>) · <b>${nhapOn}/${nhapAll.length}</b>`,
-    `• 📤 <b>Xuất (X · ${escapeHtml(cfg.xuatLoaiCont || "20'")}):</b> ${xuatStatus} · <b>${xuatOn}/${xuatAll.length}</b>${xuatTarget}${skipTodayNote}`
+    `• Trạng thái: ${xuatStatus}${skipTodayNote}`,
+    `• Phạm vi áp dụng: <b>${escapeHtml(formatXuatFilterSummary(cfg))}</b>`,
+    `• Nhóm báo cáo TG: ${xuatTarget} · Cấu hình bật: <b>${xuatOn}/${xuatAll.length}</b>`,
+    '<i>(Gõ /menu để về bảng điều khiển Hàng Nhập)</i>'
   ].join('\n');
 
   const xuatToggleLabel = cfg.xuatEnabled !== false ? '⏸ Tắt Xuất 5p' : '▶️ Bật Xuất 5p';
   const xuatScanLabel =
-    cfg.xuatSkipDate === vnParts.todayYmd ? '📤 Xuất: Quét Mai' : '📤 Xuất: Quét Nay+Mai';
+    cfg.xuatSkipDate === vnParts.todayYmd ? '🔍 Quét Xuất (Mai)' : '🔍 Quét Xuất (Nay+Mai)';
+  const fltBtn = (flag, label, cb) =>
+    Markup.button.callback(`${flag ? '✅' : '❌'} ${label}`, cb);
 
   const keyboard = Markup.inlineKeyboard([
-    [
-      Markup.button.callback('🔍 Nhập: Quét mai', 'dash_scan_tomorrow'),
-      Markup.button.callback('📅 Nhập: Quét nay', 'dash_scan_today')
-    ],
     [
       Markup.button.callback(xuatScanLabel, 'dash_scan_xuat'),
       Markup.button.callback(xuatToggleLabel, 'dash_toggle_xuat')
     ],
     [
+      fltBtn(f.vendor20, "Vendor 20'", 'dx_flt_vendor20'),
+      fltBtn(f.vietsun20, "VIETSUN 20'", 'dx_flt_vietsun20')
+    ],
+    [
+      fltBtn(f.vendor40, "Vendor 40'", 'dx_flt_vendor40'),
+      fltBtn(f.vietsun40, "VIETSUN 40'", 'dx_flt_vietsun40')
+    ],
+    [
+      Markup.button.callback('➕ Thêm Kho/Khách/Chủ hàng Xuất', 'dash_add_xuat_type')
+    ],
+    [
+      Markup.button.callback('👥 Quản lý / Xóa cấu hình Xuất', 'dash_mgr_X_0')
+    ],
+    [
       Markup.button.callback('⏪ Thu hồi Xuất / Tắt Hôm nay', 'dash_recall_xuat')
     ],
     [
-      Markup.button.callback('➕ Nhập: Kho trả', 'dash_add_kho'),
-      Markup.button.callback('➕ Nhập: Khách hàng', 'dash_add_khach')
-    ],
-    [
-      Markup.button.callback('➕ Xuất: Thêm Kho/Khách', 'dash_add_xuat_type')
-    ],
-    [
-      Markup.button.callback('👥 Quản lý / Xóa (Nhập & Xuất)', 'dash_mgr_0')
-    ],
-    [
-      Markup.button.callback('⏹ Dừng lặp Nhập 15p', 'dash_stop_loop'),
-      Markup.button.callback('🔄 Làm mới', 'dash_refresh')
+      Markup.button.callback('🔄 Làm mới', 'dash_x_refresh'),
+      Markup.button.callback('📥 Menu Hàng Nhập (/menu)', 'dash_back_menu')
     ]
   ]);
 
   return { text, extra: { parse_mode: 'HTML', ...keyboard } };
 }
 
-function buildOptionsKeyboard(items, page, prefix, showOwner = false) {
+function buildOptionsKeyboard(items, page, prefix, showOwner = false, backAction = 'dash_back_menu') {
   const totalPages = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
   const safePage = Math.max(0, Math.min(page, totalPages - 1));
   const slice = items.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
@@ -206,12 +280,12 @@ function buildOptionsKeyboard(items, page, prefix, showOwner = false) {
   if (safePage > 0) nav.push(Markup.button.callback('◀️ Trước', `${prefix}_p_${safePage - 1}`));
   if (safePage < totalPages - 1) nav.push(Markup.button.callback('Sau ▶️', `${prefix}_p_${safePage + 1}`));
   if (nav.length) rows.push(nav);
-  rows.push([Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]);
+  rows.push([Markup.button.callback('⬅️ Quay lại Menu', backAction)]);
 
   return { rows, safePage, totalPages };
 }
 
-function buildGroupsKeyboard(groups, page) {
+function buildGroupsKeyboard(groups, page, backAction = 'dash_back_menu') {
   const totalPages = Math.max(1, Math.ceil(groups.length / PAGE_SIZE));
   const safePage = Math.max(0, Math.min(page, totalPages - 1));
   const slice = groups.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
@@ -226,35 +300,39 @@ function buildGroupsKeyboard(groups, page) {
   if (safePage > 0) nav.push(Markup.button.callback('◀️ Trước', `dgrp_p_${safePage - 1}`));
   if (safePage < totalPages - 1) nav.push(Markup.button.callback('Sau ▶️', `dgrp_p_${safePage + 1}`));
   if (nav.length) rows.push(nav);
-  rows.push([Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]);
+  rows.push([Markup.button.callback('⬅️ Quay lại Menu', backAction)]);
 
   return { rows, safePage, totalPages };
 }
 
-function buildManagerKeyboard(cfg, page) {
-  const totalPages = Math.max(1, Math.ceil(cfg.customers.length / MGR_PAGE_SIZE));
+function buildManagerKeyboard(cfg, page, scope = 'N') {
+  const filtered = cfg.customers
+    .map((c, realIdx) => ({ c, realIdx }))
+    .filter(({ c }) => (c.nhapXuat || 'N') === scope);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / MGR_PAGE_SIZE));
   const safePage = Math.max(0, Math.min(page, totalPages - 1));
-  const slice = cfg.customers.slice(safePage * MGR_PAGE_SIZE, (safePage + 1) * MGR_PAGE_SIZE);
+  const slice = filtered.slice(safePage * MGR_PAGE_SIZE, (safePage + 1) * MGR_PAGE_SIZE);
 
-  const rows = slice.map((c, idx) => {
-    const realIdx = safePage * MGR_PAGE_SIZE + idx;
+  const rows = slice.map(({ c, realIdx }, idx) => {
+    const num = safePage * MGR_PAGE_SIZE + idx + 1;
     const icon = c.enabled === false ? '❌' : '✅';
-    const nx = c.nhapXuat === 'X' ? '[X]' : '[N]';
     const tag = c.filterField === 'khoTra' ? '(Kho)' : '';
-    const label = `${icon}${nx} ${realIdx + 1}. ${c.khachFilter || c.chuhang}${tag}`;
+    const ownerTag = scope === 'X' && c.chuhang && c.khachFilter ? `[${c.chuhang}] ` : '';
+    const label = `${icon} ${num}. ${ownerTag}${c.khachFilter || c.chuhang}${tag}`;
     return [
-      Markup.button.callback(label.slice(0, 44), `dmgr_tog_${safePage}_${realIdx}`),
-      Markup.button.callback('🗑 Xóa', `dmgr_ask_${safePage}_${realIdx}`)
+      Markup.button.callback(label.slice(0, 44), `dmgr_tog_${scope}_${safePage}_${realIdx}`),
+      Markup.button.callback('🗑 Xóa', `dmgr_ask_${scope}_${safePage}_${realIdx}`)
     ];
   });
 
   const nav = [];
-  if (safePage > 0) nav.push(Markup.button.callback('◀️ Trước', `dash_mgr_${safePage - 1}`));
-  if (safePage < totalPages - 1) nav.push(Markup.button.callback('Sau ▶️', `dash_mgr_${safePage + 1}`));
+  if (safePage > 0) nav.push(Markup.button.callback('◀️ Trước', `dash_mgr_${scope}_${safePage - 1}`));
+  if (safePage < totalPages - 1) nav.push(Markup.button.callback('Sau ▶️', `dash_mgr_${scope}_${safePage + 1}`));
   if (nav.length) rows.push(nav);
-  rows.push([Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]);
+  const backAction = scope === 'X' ? 'dash_back_menux' : 'dash_back_menu';
+  rows.push([Markup.button.callback(scope === 'X' ? '⬅️ Quay lại Menu Xuất' : '⬅️ Quay lại Menu Nhập', backAction)]);
 
-  return { rows, safePage, totalPages };
+  return { rows, safePage, totalPages, count: filtered.length };
 }
 
 export function registerDashboardActions(bot, deps) {
@@ -308,7 +386,7 @@ export function registerDashboardActions(bot, deps) {
         [Markup.button.callback(`⏪ Hôm nay · TẤT CẢ (${cTodayAll})`, 'rx_run_today_all')],
         [Markup.button.callback(`⏪ Ngày mai · TẤT CẢ (${cTomorrowAll})`, 'rx_run_tomorrow_all')],
         [Markup.button.callback(skipLabel, 'rx_toggle_skiptoday')],
-        [Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]
+        [Markup.button.callback('⬅️ Quay lại Menu Xuất', 'dash_back_menux')]
       ])
     };
     return { text, extra };
@@ -335,7 +413,10 @@ export function registerDashboardActions(bot, deps) {
         Markup.button.callback(`🚫 Dừng hẳn quét Xuất Hôm Nay (${vnParts.todayYmd})`, 'rx_toggle_skiptoday')
       ]);
     }
-    buttons.push([Markup.button.callback('⏪ Menu Thu hồi', 'dash_recall_xuat'), Markup.button.callback('🏠 Menu chính', 'dash_back_menu')]);
+    buttons.push([
+      Markup.button.callback('⏪ Menu Thu hồi', 'dash_recall_xuat'),
+      Markup.button.callback('📤 Menu Hàng Xuất', 'dash_back_menux')
+    ]);
     return { text: msg, extra: { parse_mode: 'HTML', ...Markup.inlineKeyboard(buttons) } };
   }
 
@@ -400,6 +481,11 @@ export function registerDashboardActions(bot, deps) {
     await ctx.reply(text, extra);
   });
 
+  bot.command('menux', async (ctx) => {
+    const { text, extra } = buildExportDashboardMessage(loadConfig(), getVnNowParts());
+    await ctx.reply(text, extra);
+  });
+
   bot.action('dash_refresh', async (ctx) => {
     await ctx.answerCbQuery('Đã làm mới');
     const { text, extra } = buildDashboardMessage(loadConfig(), getVnNowParts());
@@ -409,6 +495,12 @@ export function registerDashboardActions(bot, deps) {
   bot.action('dash_back_menu', async (ctx) => {
     await ctx.answerCbQuery();
     const { text, extra } = buildDashboardMessage(loadConfig(), getVnNowParts());
+    await ctx.editMessageText(text, extra).catch(() => undefined);
+  });
+
+  bot.action(['dash_open_menux', 'dash_back_menux', 'dash_x_refresh'], async (ctx) => {
+    await ctx.answerCbQuery(ctx.match?.[0] === 'dash_x_refresh' ? 'Đã làm mới' : undefined);
+    const { text, extra } = buildExportDashboardMessage(loadConfig(), getVnNowParts());
     await ctx.editMessageText(text, extra).catch(() => undefined);
   });
 
@@ -428,7 +520,26 @@ export function registerDashboardActions(bot, deps) {
     if (cfg.xuatEnabled) cfg.xuatNextCheckAt = Date.now() + 3000;
     saveConfig(cfg);
     await ctx.answerCbQuery(cfg.xuatEnabled ? 'Đã BẬT quét Xuất 5p' : 'Đã TẮT quét Xuất 5p');
-    const { text, extra } = buildDashboardMessage(cfg, getVnNowParts());
+    const { text, extra } = buildExportDashboardMessage(cfg, getVnNowParts());
+    await ctx.editMessageText(text, extra).catch(() => undefined);
+  });
+
+  const XUAT_FILTER_LABELS = {
+    vendor20: "Vendor 20'",
+    vietsun20: "VIETSUN 20'",
+    vendor40: "Vendor 40'",
+    vietsun40: "VIETSUN 40'"
+  };
+
+  bot.action(/^dx_flt_(vendor20|vietsun20|vendor40|vietsun40)$/, async (ctx) => {
+    const key = ctx.match[1];
+    const cfg = loadConfig();
+    const filters = getXuatFilters(cfg);
+    filters[key] = !filters[key];
+    cfg.xuatFilters = filters;
+    saveConfig(cfg);
+    await ctx.answerCbQuery(`${XUAT_FILTER_LABELS[key]}: ${filters[key] ? 'ĐÃ BẬT' : 'ĐÃ TẮT'}`);
+    const { text, extra } = buildExportDashboardMessage(cfg, getVnNowParts());
     await ctx.editMessageText(text, extra).catch(() => undefined);
   });
 
@@ -457,15 +568,16 @@ export function registerDashboardActions(bot, deps) {
 
   bot.action('dash_add_xuat_type', async (ctx) => {
     await ctx.answerCbQuery();
+    const cfg = loadConfig();
     await ctx.editMessageText(
-      '📤 <b>THÊM CẤU HÌNH HÀNG XUẤT (Cont 20\' + 40\' VS)</b>\nChọn cách lọc muốn thêm (ưu tiên: Kho → Khách → Chủ hàng):',
+      `📤 <b>THÊM CẤU HÌNH HÀNG XUẤT (${escapeHtml(formatXuatFilterSummary(cfg))})</b>\nChọn cách lọc muốn thêm (ưu tiên: Kho → Khách → Chủ hàng):`,
       {
         parse_mode: 'HTML',
         ...Markup.inlineKeyboard([
           [Markup.button.callback('🏭 Xuất theo Kho đóng (Ưu tiên)', 'dash_add_xkho')],
           [Markup.button.callback('🏢 Xuất theo Khách hàng', 'dash_add_xkhach')],
           [Markup.button.callback('📦 Xuất theo Chủ hàng (VSV, LOG, DPT...)', 'dash_add_xchuhang')],
-          [Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]
+          [Markup.button.callback('⬅️ Quay lại Menu Xuất', 'dash_back_menux')]
         ])
       }
     ).catch(() => undefined);
@@ -480,17 +592,18 @@ export function registerDashboardActions(bot, deps) {
       const dateLabel = `${todayYmd} & ${tomorrowYmd}`;
       let items;
       if (nhapXuat === 'X' && fieldName === 'chuHang') {
-        items = await fetchXuatOwnerOptions([todayYmd, tomorrowYmd], cfg.xuatLoaiCont || "20'");
+        items = await fetchXuatOwnerOptions([todayYmd, tomorrowYmd], cfg);
       } else if (nhapXuat === 'X') {
-        items = await fetchXuatFieldOptions(fieldName, [todayYmd, tomorrowYmd], cfg.xuatLoaiCont || "20'");
+        items = await fetchXuatFieldOptions(fieldName, [todayYmd, tomorrowYmd], cfg);
       } else {
         items = await fetchFieldOptions('VSV', fieldName, [todayYmd, tomorrowYmd]);
       }
 
+      const backAction = nhapXuat === 'X' ? 'dash_back_menux' : 'dash_back_menu';
       if (!items.length) {
         return ctx.editMessageText(
-          `⚠️ Không tìm thấy dữ liệu ${nhapXuat === 'X' ? 'Hàng Xuất (20\')' : 'Hàng Nhập'} trong hôm nay & ngày mai (${dateLabel}).`,
-          Markup.inlineKeyboard([[Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]])
+          `⚠️ Không tìm thấy dữ liệu ${nhapXuat === 'X' ? `Hàng Xuất (${escapeHtml(formatXuatFilterSummary(cfg))})` : 'Hàng Nhập'} trong hôm nay & ngày mai (${dateLabel}).`,
+          Markup.inlineKeyboard([[Markup.button.callback('⬅️ Quay lại Menu', backAction)]])
         );
       }
       wizardState.set(uid, {
@@ -505,8 +618,8 @@ export function registerDashboardActions(bot, deps) {
       const prefix = nhapXuat === 'X'
         ? (fieldName === 'khoTra' ? 'dxkho' : fieldName === 'chuHang' ? 'dxown' : 'dxkh')
         : (fieldName === 'khoTra' ? 'dkho' : 'dkh');
-      const { rows, safePage, totalPages } = buildOptionsKeyboard(items, 0, prefix, nhapXuat === 'X' && fieldName !== 'chuHang');
-      const nxLabel = nhapXuat === 'X' ? `XUẤT (Cont ${cfg.xuatLoaiCont || "20'"})` : 'NHẬP (VSV)';
+      const { rows, safePage, totalPages } = buildOptionsKeyboard(items, 0, prefix, nhapXuat === 'X' && fieldName !== 'chuHang', backAction);
+      const nxLabel = nhapXuat === 'X' ? `XUẤT (${escapeHtml(formatXuatFilterSummary(cfg))})` : 'NHẬP (VSV)';
       const title = fieldName === 'khoTra'
         ? `🏭 <b>CHỌN KHO ${nxLabel} (ưu tiên):</b>`
         : fieldName === 'chuHang'
@@ -532,9 +645,10 @@ export function registerDashboardActions(bot, deps) {
     const prefix = ctx.match[1];
     const page = Number(ctx.match[2]);
     const st = wizardState.get(uid);
-    if (!st?.items?.length) return ctx.answerCbQuery('Phiên đã hết hạn, bấm lại từ /menu');
+    if (!st?.items?.length) return ctx.answerCbQuery('Phiên đã hết hạn, bấm lại từ /menu hoặc /menux');
     await ctx.answerCbQuery();
-    const { rows, safePage, totalPages } = buildOptionsKeyboard(st.items, page, prefix, st.nhapXuat === 'X' && st.fieldName !== 'chuHang');
+    const backAction = st.nhapXuat === 'X' ? 'dash_back_menux' : 'dash_back_menu';
+    const { rows, safePage, totalPages } = buildOptionsKeyboard(st.items, page, prefix, st.nhapXuat === 'X' && st.fieldName !== 'chuHang', backAction);
     const nxLabel = st.nhapXuat === 'X' ? 'XUẤT' : 'NHẬP';
     const title = st.fieldName === 'khoTra'
       ? `🏭 <b>CHỌN KHO ${nxLabel} (ưu tiên):</b>`
@@ -552,22 +666,23 @@ export function registerDashboardActions(bot, deps) {
     const idx = Number(ctx.match[2]);
     const st = wizardState.get(uid);
     const chosen = st?.items?.[idx];
-    if (!chosen) return ctx.answerCbQuery('Phiên đã hết hạn, bấm lại từ /menu');
+    if (!chosen) return ctx.answerCbQuery('Phiên đã hết hạn, bấm lại từ /menu hoặc /menux');
 
     await ctx.answerCbQuery('Đang tải nhóm Zalo...');
     try {
       const groups = await fetchZaloGroups(pushUrl);
+      const backAction = st.nhapXuat === 'X' ? 'dash_back_menux' : 'dash_back_menu';
       if (!groups.length) {
         return ctx.editMessageText(
           '⚠️ Chưa tìm thấy nhóm Zalo nào.',
-          Markup.inlineKeyboard([[Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]])
+          Markup.inlineKeyboard([[Markup.button.callback('⬅️ Quay lại Menu', backAction)]])
         );
       }
       st.selectedName = st.fieldName === 'chuHang' ? '' : chosen.name;
       st.selectedDisplay = chosen.name;
       st.selectedChuhang = chosen.chuhang || 'VSV';
       st.groups = groups;
-      const { rows, safePage, totalPages } = buildGroupsKeyboard(groups, 0);
+      const { rows, safePage, totalPages } = buildGroupsKeyboard(groups, 0, backAction);
       const kind = st.fieldName === 'khoTra' ? 'Kho' : st.fieldName === 'chuHang' ? 'Chủ hàng' : 'Khách hàng';
       const nx = st.nhapXuat === 'X' ? 'HÀNG XUẤT' : 'HÀNG NHẬP';
       await ctx.editMessageText(
@@ -583,9 +698,10 @@ export function registerDashboardActions(bot, deps) {
     const uid = String(ctx.from?.id || '');
     const page = Number(ctx.match[1]);
     const st = wizardState.get(uid);
-    if (!st?.groups?.length) return ctx.answerCbQuery('Phiên đã hết hạn, bấm lại từ /menu');
+    if (!st?.groups?.length) return ctx.answerCbQuery('Phiên đã hết hạn, bấm lại từ /menu hoặc /menux');
     await ctx.answerCbQuery();
-    const { rows, safePage, totalPages } = buildGroupsKeyboard(st.groups, page);
+    const backAction = st.nhapXuat === 'X' ? 'dash_back_menux' : 'dash_back_menu';
+    const { rows, safePage, totalPages } = buildGroupsKeyboard(st.groups, page, backAction);
     const kind = st.fieldName === 'khoTra' ? 'Kho' : st.fieldName === 'chuHang' ? 'Chủ hàng' : 'Khách hàng';
     await ctx.editMessageText(
       `✅ Đã chọn ${kind}: <b>${escapeHtml(st.selectedDisplay || st.selectedChuhang)}</b>\n\n💬 <b>CHỌN NHÓM ZALO ĐỂ GÁN:</b>\n<i>Trang ${safePage + 1}/${totalPages}</i>`,
@@ -599,7 +715,7 @@ export function registerDashboardActions(bot, deps) {
     const st = wizardState.get(uid);
     const grp = st?.groups?.[idx];
     if (!st || !grp || (st.fieldName !== 'chuHang' && !st.selectedName)) {
-      return ctx.answerCbQuery('Phiên đã hết hạn, bấm lại từ /menu');
+      return ctx.answerCbQuery('Phiên đã hết hạn, bấm lại từ /menu hoặc /menux');
     }
 
     const chuhang = st.selectedChuhang || 'VSV';
@@ -645,6 +761,8 @@ export function registerDashboardActions(bot, deps) {
       : (st.fieldName === 'khoTra'
           ? Markup.button.callback('➕ Thêm Kho Nhập khác', 'dash_add_kho')
           : Markup.button.callback('➕ Thêm Khách Nhập khác', 'dash_add_khach'));
+    const mgrAction = nhapXuat === 'X' ? 'dash_mgr_X_0' : 'dash_mgr_N_0';
+    const backAction = nhapXuat === 'X' ? 'dash_back_menux' : 'dash_back_menu';
 
     await ctx.editMessageText(
       `🎉 <b>ĐÃ GÁN THÀNH CÔNG (${nxTag})!</b>\n\n` +
@@ -656,46 +774,60 @@ export function registerDashboardActions(bot, deps) {
         parse_mode: 'HTML',
         ...Markup.inlineKeyboard([
           [addMoreBtn],
-          [Markup.button.callback('👥 Quản lý / Xóa khách', 'dash_mgr_0')],
-          [Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]
+          [Markup.button.callback(nhapXuat === 'X' ? '👥 Quản lý / Xóa Xuất' : '👥 Quản lý / Xóa Nhập', mgrAction)],
+          [Markup.button.callback(nhapXuat === 'X' ? '⬅️ Quay lại Menu Xuất' : '⬅️ Quay lại Menu Nhập', backAction)]
         ])
       }
     ).catch(() => undefined);
   });
 
-  bot.action(/^dash_mgr_(\d+)$/, async (ctx) => {
-    const page = Number(ctx.match[1]);
-    await ctx.answerCbQuery();
+  async function renderManager(ctx, scope, page) {
     const cfg = loadConfig();
-    if (!cfg.customers.length) {
+    const { rows, safePage, totalPages, count } = buildManagerKeyboard(cfg, page, scope);
+    const backAction = scope === 'X' ? 'dash_back_menux' : 'dash_back_menu';
+    const label = scope === 'X' ? 'HÀNG XUẤT [X]' : 'HÀNG NHẬP [N]';
+    if (!count) {
       return ctx.editMessageText(
-        'Chưa có khách hàng / kho nào.',
-        Markup.inlineKeyboard([[Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]])
+        `Chưa có cấu hình ${label} nào.`,
+        Markup.inlineKeyboard([[Markup.button.callback('⬅️ Quay lại Menu', backAction)]])
       ).catch(() => undefined);
     }
-    const { rows, safePage, totalPages } = buildManagerKeyboard(cfg, page);
     await ctx.editMessageText(
-      `👥 <b>QUẢN LÝ NHẬP [N] & XUẤT [X]</b> (Trang ${safePage + 1}/${totalPages})\n<i>Bấm tên để Bật/Tắt · Bấm 🗑 để Xóa</i>`,
+      `👥 <b>QUẢN LÝ ${label}</b> (Trang ${safePage + 1}/${totalPages})\n<i>Bấm tên để Bật/Tắt · Bấm 🗑 để Xóa</i>`,
       { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
     ).catch(() => undefined);
+  }
+
+  bot.action('dash_mgr_0', async (ctx) => {
+    await ctx.answerCbQuery();
+    await renderManager(ctx, 'N', 0);
   });
 
-  bot.action(/^dmgr_tog_(\d+)_(\d+)$/, async (ctx) => {
-    const page = Number(ctx.match[1]);
-    const idx = Number(ctx.match[2]);
+  bot.action(/^dash_mgr_(N|X)_(\d+)$/, async (ctx) => {
+    const scope = ctx.match[1];
+    const page = Number(ctx.match[2]);
+    await ctx.answerCbQuery();
+    await renderManager(ctx, scope, page);
+  });
+
+  bot.action(/^dmgr_tog_(N|X)_(\d+)_(\d+)$/, async (ctx) => {
+    const scope = ctx.match[1];
+    const page = Number(ctx.match[2]);
+    const idx = Number(ctx.match[3]);
     const cfg = loadConfig();
     const item = cfg.customers[idx];
     if (!item) return ctx.answerCbQuery('Không tìm thấy');
     item.enabled = item.enabled === false;
     saveConfig(cfg);
     await ctx.answerCbQuery(item.enabled ? 'Đã bật' : 'Đã tắt');
-    const { rows } = buildManagerKeyboard(cfg, page);
+    const { rows } = buildManagerKeyboard(cfg, page, scope);
     await ctx.editMessageReplyMarkup(Markup.inlineKeyboard(rows).reply_markup).catch(() => undefined);
   });
 
-  bot.action(/^dmgr_ask_(\d+)_(\d+)$/, async (ctx) => {
-    const page = Number(ctx.match[1]);
-    const idx = Number(ctx.match[2]);
+  bot.action(/^dmgr_ask_(N|X)_(\d+)_(\d+)$/, async (ctx) => {
+    const scope = ctx.match[1];
+    const page = Number(ctx.match[2]);
+    const idx = Number(ctx.match[3]);
     const cfg = loadConfig();
     const item = cfg.customers[idx];
     if (!item) return ctx.answerCbQuery('Không tìm thấy');
@@ -710,31 +842,22 @@ export function registerDashboardActions(bot, deps) {
         parse_mode: 'HTML',
         ...Markup.inlineKeyboard([
           [
-            Markup.button.callback('✅ Xác nhận xóa', `dmgr_del_${page}_${idx}`),
-            Markup.button.callback('❌ Hủy', `dash_mgr_${page}`)
+            Markup.button.callback('✅ Xác nhận xóa', `dmgr_del_${scope}_${page}_${idx}`),
+            Markup.button.callback('❌ Hủy', `dash_mgr_${scope}_${page}`)
           ]
         ])
       }
     ).catch(() => undefined);
   });
 
-  bot.action(/^dmgr_del_(\d+)_(\d+)$/, async (ctx) => {
-    const page = Number(ctx.match[1]);
-    const idx = Number(ctx.match[2]);
+  bot.action(/^dmgr_del_(N|X)_(\d+)_(\d+)$/, async (ctx) => {
+    const scope = ctx.match[1];
+    const page = Number(ctx.match[2]);
+    const idx = Number(ctx.match[3]);
     const cfg = loadConfig();
     const removed = cfg.customers.splice(idx, 1)[0];
     saveConfig(cfg);
     await ctx.answerCbQuery(removed ? `Đã xóa ${removed.khachFilter || removed.chuhang}` : 'Đã xóa');
-    if (!cfg.customers.length) {
-      return ctx.editMessageText(
-        '🗑 Đã xóa hết. Chưa có khách hàng / kho nào.',
-        Markup.inlineKeyboard([[Markup.button.callback('⬅️ Quay lại Menu', 'dash_back_menu')]])
-      ).catch(() => undefined);
-    }
-    const { rows, safePage, totalPages } = buildManagerKeyboard(cfg, page);
-    await ctx.editMessageText(
-      `👥 <b>QUẢN LÝ NHẬP [N] & XUẤT [X]</b> (Trang ${safePage + 1}/${totalPages})\n<i>Bấm tên để Bật/Tắt · Bấm 🗑 để Xóa</i>`,
-      { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
-    ).catch(() => undefined);
+    await renderManager(ctx, scope, page);
   });
 }

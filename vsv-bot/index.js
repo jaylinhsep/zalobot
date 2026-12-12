@@ -2,7 +2,12 @@ import 'dotenv/config';
 import fs from 'fs';
 import path from 'path';
 import { Telegraf } from 'telegraf';
-import { registerDashboardActions } from './dashboard.js';
+import {
+  registerDashboardActions,
+  getXuatFilters,
+  matchXuatFilters,
+  formatXuatFilterSummary
+} from './dashboard.js';
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
 if (!BOT_TOKEN) {
@@ -33,10 +38,17 @@ function loadConfig() {
       nextCheckAt: 0,
       xuatEnabled: true,
       xuatLoaiCont: "20' + 40'VS",
+      xuatFilters: {
+        vendor20: true,
+        vietsun20: true,
+        vendor40: false,
+        vietsun40: true
+      },
       xuatNextCheckAt: 0,
       xuatReportChatId: '',
       xuatReportThreadId: 0,
       xuatReportChatTitle: '',
+      xuatSkipDate: '',
       customers: []
     };
     fs.writeFileSync(CONFIG_FILE, JSON.stringify(init, null, 2));
@@ -45,6 +57,7 @@ function loadConfig() {
   const cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
   if (cfg.xuatEnabled === undefined) cfg.xuatEnabled = true;
   if (!cfg.xuatLoaiCont || cfg.xuatLoaiCont === "20'") cfg.xuatLoaiCont = "20' + 40'VS";
+  cfg.xuatFilters = getXuatFilters(cfg);
   if (cfg.xuatNextCheckAt === undefined) cfg.xuatNextCheckAt = 0;
   if (cfg.xuatReportChatId === undefined) cfg.xuatReportChatId = '';
   if (cfg.xuatReportThreadId === undefined) cfg.xuatReportThreadId = 0;
@@ -167,19 +180,18 @@ function formatXuatRow(row) {
   ].join('\n');
 }
 
-const XUAT_40_START_DATE = '2026-12-12';
-
-function matchXuatLoaiCont(row, loaiContFilter) {
-  const f = String(loaiContFilter || "20' + 40'VS").trim().toUpperCase();
-  if (f === 'ALL') return true;
-  const val = String(row.loaiCont || '').trim().toUpperCase();
-  const ngay = String(row.ngayTraHang || '').trim();
-  const dvv = String(row.donViVc || '').trim().toUpperCase();
-  if (val.includes('20')) return true;
-  if (val.includes('40') && f.includes('40')) {
-    return ngay >= XUAT_40_START_DATE && dvv === 'VIETSUN';
-  }
-  return false;
+async function fetchXuatRows(targetDates, cfg) {
+  const dateSet = new Set(Array.isArray(targetDates) ? targetDates : [targetDates]);
+  const res = await fetch(XUAT_API_URL, { cache: 'no-store', signal: AbortSignal.timeout(20000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || 'API error');
+  return (data.rows || []).filter(
+    (r) =>
+      dateSet.has(String(r.ngayTraHang || '').trim()) &&
+      String(r.nhapXuat || '').trim().toUpperCase() === 'X' &&
+      matchXuatFilters(r, cfg)
+  );
 }
 
 function getXuatTripKey(row) {
@@ -272,19 +284,7 @@ function buildXuatChangeLabels(prev, row) {
   return labels;
 }
 
-async function fetchXuatRows(targetDates, loaiContFilter = "20'") {
-  const dateSet = new Set(Array.isArray(targetDates) ? targetDates : [targetDates]);
-  const res = await fetch(XUAT_API_URL, { cache: 'no-store', signal: AbortSignal.timeout(20000) });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const data = await res.json();
-  if (!data.ok) throw new Error(data.error || 'API error');
-  return (data.rows || []).filter(
-    (r) =>
-      dateSet.has(String(r.ngayTraHang || '').trim()) &&
-      String(r.nhapXuat || '').trim().toUpperCase() === 'X' &&
-      matchXuatLoaiCont(r, loaiContFilter)
-  );
-}
+
 
 function filterXuatRowsForRule(allRows, c) {
   let list = allRows;
@@ -697,7 +697,7 @@ async function runXuatForCustomers(targetKey = null, forcedDates = null) {
       return { text: '⚠️ Chưa có cấu hình Hàng Xuất (X) nào.', hasChanges: false, pendingTotal: 0 };
     }
 
-    const allXuatRows = await fetchXuatRows(targetDates, cfg.xuatLoaiCont || "20' + 40'VS");
+    const allXuatRows = await fetchXuatRows(targetDates, cfg);
     const dayStatsMap = new Map();
     for (const d of targetDates) {
       dayStatsMap.set(d, {
@@ -857,7 +857,7 @@ async function runXuatForCustomers(targetKey = null, forcedDates = null) {
     }
 
     const header =
-      `📤 <b>HÀNG XUẤT · Cont ${escapeHtml(cfg.xuatLoaiCont || "20' + 40'VS")}</b>\n` +
+      `📤 <b>HÀNG XUẤT · ${escapeHtml(formatXuatFilterSummary(cfg))}</b>\n` +
       `<i>Tổng: <b>${grandSent}/${grandTotal}</b> đã gửi · Còn thiếu: <b>${grandMissing}</b></i>`;
 
     const daySections = targetDates.map((d) => buildXuatDaySection(d, dayStatsMap.get(d), vnParts, false));
@@ -893,11 +893,12 @@ bot.use((ctx, next) => {
 bot.start((ctx) =>
   ctx.reply(
     '🤖 Bot Kế Hoạch VSV (Nhập + Xuất) → Zalo\n\n' +
-      '• /menu - Mở bảng điều khiển nhanh\n' +
+      '• /menu - Bảng điều khiển Hàng Nhập (N)\n' +
+      '• /menux - Bảng điều khiển Hàng Xuất (X)\n' +
       '• /groups - Xem danh sách nhóm Zalo\n' +
       '• /preview [homnay|ngaymai|ngaymot] - Xem trước Hàng Nhập (N)\n' +
       '• /run [homnay|ngaymai|ngaymot] [tên] - Gửi Hàng Nhập (N)\n' +
-      '• /previewx - Xem trước Hàng Xuất (X · 20\' · Nay+Mai)\n' +
+      '• /previewx - Xem trước Hàng Xuất (X)\n' +
       '• /runx [homnay|ngaymai|tên] - Quét & gửi Hàng Xuất (X)\n' +
       '• /recallx [30p|2h|homnay|ngaymai] - Thu hồi tin Xuất đã gửi\n' +
       '• /list - Xem toàn bộ cấu hình Nhập & Xuất\n' +
@@ -1059,7 +1060,7 @@ bot.command('list', (ctx) => {
           : '[Tất cả]';
     return `${i + 1}. ${nx} ${c.chuhang} ${tag}${state} → ${c.zaloName || c.zaloId} (${c.zaloId})`;
   });
-  const xuatStatus = cfg.xuatEnabled !== false ? `BẬT (5p/lần · Cont ${cfg.xuatLoaiCont || "20'"})` : 'TẮT';
+  const xuatStatus = cfg.xuatEnabled !== false ? `BẬT (5p/lần · ${formatXuatFilterSummary(cfg)})` : 'TẮT';
   ctx.reply(`⏰ Nhập (N): ${cfg.schedule} (VN) | ${retryInfo}\n📤 Xuất (X): ${xuatStatus}\n\n${lines.join('\n')}`);
 });
 
@@ -1184,11 +1185,11 @@ bot.command('previewx', async (ctx) => {
     .filter((c) => c.enabled !== false && c.nhapXuat === 'X')
     .sort((a, b) => getRulePriority(a) - getRulePriority(b));
   if (!enabledAll.length) {
-    return ctx.reply('Chưa có cấu hình Hàng Xuất (X) nào. Mở /menu → ➕ Xuất: Thêm Kho/Khách để thêm.');
+    return ctx.reply('Chưa có cấu hình Hàng Xuất (X) nào. Mở /menux → ➕ Thêm Kho/Khách/Chủ hàng Xuất để thêm.');
   }
 
   try {
-    const allXuatRows = await fetchXuatRows(targetDates, cfg.xuatLoaiCont || "20' + 40'VS");
+    const allXuatRows = await fetchXuatRows(targetDates, cfg);
     let grandTotal = 0;
     let grandSent = 0;
     let grandReady = 0;
@@ -1268,7 +1269,7 @@ bot.command('previewx', async (ctx) => {
     }
 
     const header =
-      `📤 <b>XEM TRƯỚC HÀNG XUẤT · Cont ${escapeHtml(cfg.xuatLoaiCont || "20' + 40'VS")}</b>\n` +
+      `📤 <b>XEM TRƯỚC HÀNG XUẤT · ${escapeHtml(formatXuatFilterSummary(cfg))}</b>\n` +
       `<i>Tổng: <b>${grandTotal}</b> · Đã gửi: <b>${grandSent}</b> · Sẵn sàng: <b>${grandReady}</b> · Thiếu ĐK: <b>${grandMissing}</b></i>`;
 
     ctx.reply([header, ...daySections].join('\n\n'), { parse_mode: 'HTML' });
@@ -1281,9 +1282,10 @@ bot.command('runx', async (ctx) => {
   const args = ctx.message.text.trim().split(/\s+/).slice(1);
   const { dateYmd, consumed } = parseDateArg(args[0]);
   const vnParts = getVnNowParts();
-  const targetDates = dateYmd ? [dateYmd] : getDefaultXuatDates(loadConfig(), vnParts);
+  const initCfg = loadConfig();
+  const targetDates = dateYmd ? [dateYmd] : getDefaultXuatDates(initCfg, vnParts);
   const targetKey = (consumed ? args.slice(1) : args).join(' ').trim() || null;
-  await ctx.reply(`⏳ Đang quét Hàng Xuất (X · Cont 20') ngày <code>${targetDates.join(' & ')}</code>...`, { parse_mode: 'HTML' });
+  await ctx.reply(`⏳ Đang quét Hàng Xuất (X · ${escapeHtml(formatXuatFilterSummary(initCfg))}) ngày <code>${targetDates.join(' & ')}</code>...`, { parse_mode: 'HTML' });
   const res = await runXuatForCustomers(targetKey, targetDates);
   await ctx.reply(res.text, { parse_mode: 'HTML' });
   const cfg = loadConfig();
