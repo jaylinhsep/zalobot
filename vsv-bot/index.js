@@ -211,6 +211,15 @@ function getXuatSnapshot(row) {
   };
 }
 
+function normalizeSealForCompare(seal) {
+  const s = String(seal || '').trim();
+  if (!s) return '';
+  const digitsOnly = s.replace(/\D/g, '');
+  const hasLetters = /[A-Za-zÀ-ỹ]/.test(s);
+  if (hasLetters && digitsOnly) return digitsOnly;
+  return s.replace(/\s+/g, '').toUpperCase();
+}
+
 function getXuatDriverSig(row) {
   const s = getXuatSnapshot(row);
   return [
@@ -218,7 +227,7 @@ function getXuatDriverSig(row) {
     s.tenTaiXe,
     s.soDienThoai,
     s.soCont,
-    s.soSeal,
+    normalizeSealForCompare(s.soSeal),
     s.cccd,
     s.gplx
   ].join('|');
@@ -257,7 +266,7 @@ function buildXuatChangeLabels(prev, row) {
   if (oldSnap.soCont !== curSnap.soCont) {
     labels.push('CẬP NHẬT SỐ CONT');
   }
-  if (oldSnap.soSeal !== curSnap.soSeal) {
+  if (normalizeSealForCompare(oldSnap.soSeal) !== normalizeSealForCompare(curSnap.soSeal)) {
     labels.push('CẬP NHẬT SỐ SEAL');
   }
   return labels;
