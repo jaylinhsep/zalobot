@@ -131,20 +131,19 @@ function isXuatRowComplete(row) {
   const plate = String(row.bienSoXe || '').trim();
   const driver = String(row.tenTaiXe || '').trim();
   const phone = String(row.soDienThoai || '').trim();
+  const cccd = String(row.cccd || '').trim();
   const soCont = String(row.soCont || '').trim();
   const soSeal = String(row.soSeal || '').trim();
-  if (!(plate && driver && driver !== 'Chưa có thông tin' && phone && soCont && soSeal)) {
-    return false;
-  }
-  const dvv = String(row.donViVc || '').trim().toUpperCase();
-  if (dvv === 'VIETSUN') {
-    const cccd = String(row.cccd || '').trim();
-    const gplx = String(row.gplx || '').trim();
-    if (!cccd || cccd === 'Chưa có thông tin' || !gplx || gplx === 'Chưa có thông tin') {
-      return false;
-    }
-  }
-  return true;
+  return Boolean(
+    plate &&
+      driver &&
+      driver !== 'Chưa có thông tin' &&
+      phone &&
+      cccd &&
+      cccd !== 'Chưa có thông tin' &&
+      soCont &&
+      soSeal
+  );
 }
 
 function formatYmdToDmy(ymd) {
