@@ -220,9 +220,7 @@ function getXuatDriverSig(row) {
     s.soCont,
     s.soSeal,
     s.cccd,
-    s.gplx,
-    s.khoTra,
-    s.diaChi
+    s.gplx
   ].join('|');
 }
 
@@ -261,12 +259,6 @@ function buildXuatChangeLabels(prev, row) {
   }
   if (oldSnap.soSeal !== curSnap.soSeal) {
     labels.push('CẬP NHẬT SỐ SEAL');
-  }
-  if (
-    (oldSnap.khoTra !== undefined && oldSnap.khoTra !== curSnap.khoTra) ||
-    (oldSnap.diaChi !== undefined && oldSnap.diaChi !== curSnap.diaChi)
-  ) {
-    labels.push('CẬP NHẬT KHO / ĐỊA CHỈ');
   }
   return labels;
 }
