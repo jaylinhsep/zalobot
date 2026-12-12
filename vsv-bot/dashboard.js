@@ -5,26 +5,50 @@ const MGR_PAGE_SIZE = 8;
 const XUAT_API_URL = 'https://huuhoanet.jaywoodstore.workers.dev/?refresh=1';
 const XUAT_40_START_DATE = '2026-12-12';
 const wizardState = new Map();
+const dateWizardState = new Map();
+
+function shortDm(ymd) {
+  const p = String(ymd || '').split('-');
+  return p.length === 3 ? `${p[2]}/${p[1]}` : String(ymd || '');
+}
 
 export function getXuatFilters(cfg) {
   const f = cfg?.xuatFilters;
+  const normRule = (val, defEnabled, defFrom = '') => {
+    if (val && typeof val === 'object') {
+      return {
+        enabled: val.enabled !== false,
+        from: String(val.from || '').trim(),
+        to: String(val.to || '').trim()
+      };
+    }
+    if (typeof val === 'boolean') {
+      return { enabled: val, from: defFrom, to: '' };
+    }
+    return { enabled: defEnabled, from: defFrom, to: '' };
+  };
   if (f && typeof f === 'object') {
     return {
-      vendor20: f.vendor20 !== false,
-      vietsun20: f.vietsun20 !== false,
-      vendor40: Boolean(f.vendor40),
-      vietsun40: f.vietsun40 !== false
+      vendor20: normRule(f.vendor20, true, ''),
+      vietsun20: normRule(f.vietsun20, true, ''),
+      vendor40: normRule(f.vendor40, false, XUAT_40_START_DATE),
+      vietsun40: normRule(f.vietsun40, true, XUAT_40_START_DATE)
     };
   }
   const legacy = String(cfg?.xuatLoaiCont || "20' + 40'VS").toUpperCase();
   if (legacy === 'ALL') {
-    return { vendor20: true, vietsun20: true, vendor40: true, vietsun40: true };
+    return {
+      vendor20: { enabled: true, from: '', to: '' },
+      vietsun20: { enabled: true, from: '', to: '' },
+      vendor40: { enabled: true, from: XUAT_40_START_DATE, to: '' },
+      vietsun40: { enabled: true, from: XUAT_40_START_DATE, to: '' }
+    };
   }
   return {
-    vendor20: true,
-    vietsun20: true,
-    vendor40: false,
-    vietsun40: legacy.includes('40')
+    vendor20: { enabled: true, from: '', to: '' },
+    vietsun20: { enabled: true, from: '', to: '' },
+    vendor40: { enabled: false, from: XUAT_40_START_DATE, to: '' },
+    vietsun40: { enabled: legacy.includes('40'), from: XUAT_40_START_DATE, to: '' }
   };
 }
 
@@ -33,23 +57,34 @@ export function matchXuatFilters(r, cfg) {
   const lc = String(r.loaiCont || '').trim().toUpperCase();
   const ngay = String(r.ngayTraHang || '').trim();
   const isVietsun = String(r.donViVc || '').trim().toUpperCase() === 'VIETSUN';
+  let rule = null;
   if (lc.includes('20')) {
-    return isVietsun ? filters.vietsun20 : filters.vendor20;
+    rule = isVietsun ? filters.vietsun20 : filters.vendor20;
+  } else if (lc.includes('40')) {
+    rule = isVietsun ? filters.vietsun40 : filters.vendor40;
   }
-  if (lc.includes('40')) {
-    if (ngay && ngay < XUAT_40_START_DATE) return false;
-    return isVietsun ? filters.vietsun40 : filters.vendor40;
-  }
-  return false;
+  if (!rule?.enabled) return false;
+  if (rule.from && (!ngay || ngay < rule.from)) return false;
+  if (rule.to && (!ngay || ngay > rule.to)) return false;
+  return true;
 }
 
 export function formatXuatFilterSummary(cfg) {
   const f = getXuatFilters(cfg);
+  const items = [
+    ["Vendor 20'", f.vendor20],
+    ["VS 20'", f.vietsun20],
+    ["Vendor 40'", f.vendor40],
+    ["VS 40'", f.vietsun40]
+  ];
   const on = [];
-  if (f.vendor20) on.push("Vendor 20'");
-  if (f.vietsun20) on.push("VS 20'");
-  if (f.vendor40) on.push("Vendor 40'");
-  if (f.vietsun40) on.push("VS 40'");
+  for (const [label, rule] of items) {
+    if (!rule.enabled) continue;
+    if (rule.from && rule.to) on.push(`${label} (${shortDm(rule.from)}→${shortDm(rule.to)})`);
+    else if (rule.from) on.push(`${label} (≥${shortDm(rule.from)})`);
+    else if (rule.to) on.push(`${label} (≤${shortDm(rule.to)})`);
+    else on.push(label);
+  }
   return on.length ? on.join(' · ') : 'Đang tắt tất cả';
 }
 
@@ -230,8 +265,15 @@ export function buildExportDashboardMessage(cfg, vnParts) {
   const xuatToggleLabel = cfg.xuatEnabled !== false ? '⏸ Tắt Xuất 5p' : '▶️ Bật Xuất 5p';
   const xuatScanLabel =
     cfg.xuatSkipDate === vnParts.todayYmd ? '🔍 Quét Xuất (Mai)' : '🔍 Quét Xuất (Nay+Mai)';
-  const fltBtn = (flag, label, cb) =>
-    Markup.button.callback(`${flag ? '✅' : '❌'} ${label}`, cb);
+  const fltBtn = (rule, label, cb) => {
+    let tag = '';
+    if (rule.enabled) {
+      if (rule.from && rule.to) tag = ` (${shortDm(rule.from)}→${shortDm(rule.to)})`;
+      else if (rule.from) tag = ` (≥${shortDm(rule.from)})`;
+      else if (rule.to) tag = ` (≤${shortDm(rule.to)})`;
+    }
+    return Markup.button.callback(`${rule.enabled ? '✅' : '❌'} ${label}${tag}`, cb);
+  };
 
   const keyboard = Markup.inlineKeyboard([
     [
@@ -240,11 +282,11 @@ export function buildExportDashboardMessage(cfg, vnParts) {
     ],
     [
       fltBtn(f.vendor20, "Vendor 20'", 'dx_flt_vendor20'),
-      fltBtn(f.vietsun20, "VIETSUN 20'", 'dx_flt_vietsun20')
+      fltBtn(f.vietsun20, "VS 20'", 'dx_flt_vietsun20')
     ],
     [
       fltBtn(f.vendor40, "Vendor 40'", 'dx_flt_vendor40'),
-      fltBtn(f.vietsun40, "VIETSUN 40'", 'dx_flt_vietsun40')
+      fltBtn(f.vietsun40, "VS 40'", 'dx_flt_vietsun40')
     ],
     [
       Markup.button.callback('➕ Thêm Kho/Khách/Chủ hàng Xuất', 'dash_add_xuat_type')
@@ -531,16 +573,183 @@ export function registerDashboardActions(bot, deps) {
     vietsun40: "VIETSUN 40'"
   };
 
+  function buildXuatFilterConfigMessage(key, cfg, vnParts) {
+    const filters = getXuatFilters(cfg);
+    const rule = filters[key];
+    const label = XUAT_FILTER_LABELS[key];
+    const { todayYmd, tomorrowYmd, day2Ymd } = vnParts;
+    const mark = (cond, txt) => (cond ? `• ${txt}` : txt);
+
+    const statusLine = rule.enabled ? '✅ <b>ĐANG BẬT</b>' : '❌ <b>ĐANG TẮT</b>';
+    const fromText = rule.from ? `<code>${rule.from}</code> (${shortDm(rule.from)})` : '<i>Không giới hạn</i>';
+    const toText = rule.to ? `<code>${rule.to}</code> (${shortDm(rule.to)})` : '<i>Không giới hạn</i>';
+
+    const text = [
+      `⚙️ <b>CẤU HÌNH ÁP DỤNG: ${escapeHtml(label)}</b>`,
+      `• Trạng thái: ${statusLine}`,
+      `• Ngày bắt đầu (Từ ngày): ${fromText}`,
+      `• Ngày kết thúc (Đến ngày): ${toText}`,
+      '',
+      '<i>💡 Chọn ngày bắt đầu là <b>Ngày mai</b> nếu hôm nay nhân viên đã gửi trước rồi để tránh gửi trùng!</i>'
+    ].join('\n');
+
+    const topRow = rule.enabled
+      ? [Markup.button.callback('⏸ TẮT áp dụng mục này', `dx_rule_off_${key}`)]
+      : [
+          Markup.button.callback(`🚀 BẬT từ Mai (${shortDm(tomorrowYmd)})`, `dx_rule_tom_${key}`),
+          Markup.button.callback('✅ BẬT (dùng ngày dưới)', `dx_rule_on_${key}`)
+        ];
+
+    const fromRow = [
+      Markup.button.callback(mark(!rule.from, 'Từ: ∞'), `dx_from_${key}_none`),
+      Markup.button.callback(mark(rule.from === todayYmd, `Từ: ${shortDm(todayYmd)}`), `dx_from_${key}_today`),
+      Markup.button.callback(mark(rule.from === tomorrowYmd, `Từ: ${shortDm(tomorrowYmd)}`), `dx_from_${key}_tomorrow`),
+      Markup.button.callback(mark(rule.from === day2Ymd, `Từ: ${shortDm(day2Ymd)}`), `dx_from_${key}_day2`)
+    ];
+
+    const toRow = [
+      Markup.button.callback(mark(!rule.to, 'Đến: ∞'), `dx_to_${key}_none`),
+      Markup.button.callback(mark(rule.to === todayYmd, `Đến: ${shortDm(todayYmd)}`), `dx_to_${key}_today`),
+      Markup.button.callback(mark(rule.to === tomorrowYmd, `Đến: ${shortDm(tomorrowYmd)}`), `dx_to_${key}_tomorrow`),
+      Markup.button.callback(mark(rule.to === day2Ymd, `Đến: ${shortDm(day2Ymd)}`), `dx_to_${key}_day2`)
+    ];
+
+    const footerRow = [
+      Markup.button.callback('⌨️ Nhập ngày khác', `dx_custom_${key}`),
+      Markup.button.callback('⬅️ Quay lại Menu Xuất', 'dash_back_menux')
+    ];
+
+    return {
+      text,
+      extra: {
+        parse_mode: 'HTML',
+        ...Markup.inlineKeyboard([topRow, fromRow, toRow, footerRow])
+      }
+    };
+  }
+
+  function resolveDateChoice(choice, vnParts) {
+    if (choice === 'today') return vnParts.todayYmd;
+    if (choice === 'tomorrow') return vnParts.tomorrowYmd;
+    if (choice === 'day2') return vnParts.day2Ymd;
+    return '';
+  }
+
+  function parseUserDateToken(token, refYmd) {
+    const t = String(token || '').trim();
+    if (!t || t === '-' || t === '0' || t.toLowerCase() === 'none') return '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(t)) return t;
+    const dmY = t.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/);
+    if (dmY) {
+      return `${dmY[3]}-${dmY[2].padStart(2, '0')}-${dmY[1].padStart(2, '0')}`;
+    }
+    const dm = t.match(/^(\d{1,2})[\/-](\d{1,2})$/);
+    if (dm) {
+      const year = String(refYmd || '2026-01-01').slice(0, 4);
+      return `${year}-${dm[2].padStart(2, '0')}-${dm[1].padStart(2, '0')}`;
+    }
+    return null;
+  }
+
   bot.action(/^dx_flt_(vendor20|vietsun20|vendor40|vietsun40)$/, async (ctx) => {
     const key = ctx.match[1];
+    await ctx.answerCbQuery();
+    const { text, extra } = buildXuatFilterConfigMessage(key, loadConfig(), getVnNowParts());
+    await ctx.editMessageText(text, extra).catch(() => undefined);
+  });
+
+  bot.action(/^dx_rule_(on|off|tom)_(vendor20|vietsun20|vendor40|vietsun40)$/, async (ctx) => {
+    const mode = ctx.match[1];
+    const key = ctx.match[2];
     const cfg = loadConfig();
+    const vnParts = getVnNowParts();
     const filters = getXuatFilters(cfg);
-    filters[key] = !filters[key];
+    const rule = filters[key];
+    if (mode === 'off') {
+      rule.enabled = false;
+    } else if (mode === 'tom') {
+      rule.enabled = true;
+      rule.from = vnParts.tomorrowYmd;
+      if (rule.to && rule.to < rule.from) rule.to = '';
+    } else {
+      rule.enabled = true;
+    }
     cfg.xuatFilters = filters;
     saveConfig(cfg);
-    await ctx.answerCbQuery(`${XUAT_FILTER_LABELS[key]}: ${filters[key] ? 'ĐÃ BẬT' : 'ĐÃ TẮT'}`);
-    const { text, extra } = buildExportDashboardMessage(cfg, getVnNowParts());
+    await ctx.answerCbQuery(`${XUAT_FILTER_LABELS[key]}: ${rule.enabled ? 'ĐÃ BẬT' : 'ĐÃ TẮT'}`);
+    const { text, extra } = buildXuatFilterConfigMessage(key, cfg, vnParts);
     await ctx.editMessageText(text, extra).catch(() => undefined);
+  });
+
+  bot.action(/^dx_(from|to)_(vendor20|vietsun20|vendor40|vietsun40)_(none|today|tomorrow|day2)$/, async (ctx) => {
+    const bound = ctx.match[1];
+    const key = ctx.match[2];
+    const choice = ctx.match[3];
+    const cfg = loadConfig();
+    const vnParts = getVnNowParts();
+    const filters = getXuatFilters(cfg);
+    const rule = filters[key];
+    const val = resolveDateChoice(choice, vnParts);
+    rule[bound] = val;
+    if (rule.from && rule.to && rule.from > rule.to) {
+      if (bound === 'from') rule.to = '';
+      else rule.from = '';
+    }
+    cfg.xuatFilters = filters;
+    saveConfig(cfg);
+    await ctx.answerCbQuery(val ? `Đã đặt: ${shortDm(val)}` : 'Đã đặt: Không giới hạn');
+    const { text, extra } = buildXuatFilterConfigMessage(key, cfg, vnParts);
+    await ctx.editMessageText(text, extra).catch(() => undefined);
+  });
+
+  bot.action(/^dx_custom_(vendor20|vietsun20|vendor40|vietsun40)$/, async (ctx) => {
+    const uid = String(ctx.from?.id || '');
+    const key = ctx.match[1];
+    dateWizardState.set(uid, key);
+    await ctx.answerCbQuery();
+    await ctx.reply(
+      `⌨️ <b>NHẬP KHUNG NGÀY CHO ${escapeHtml(XUAT_FILTER_LABELS[key])}</b>\n` +
+        'Gửi 1 ngày (ngày bắt đầu) hoặc 2 ngày (bắt đầu và kết thúc), định dạng <code>DD/MM</code> hoặc <code>YYYY-MM-DD</code>:\n' +
+        '• Ví dụ 1: <code>13/12</code> → từ 13/12 trở đi\n' +
+        '• Ví dụ 2: <code>13/12 15/12</code> → từ 13/12 đến hết 15/12\n' +
+        '• Ví dụ 3: <code>- 15/12</code> → đến hết 15/12\n' +
+        '• Gõ <code>huy</code> để hủy.',
+      { parse_mode: 'HTML' }
+    );
+  });
+
+  bot.on('text', async (ctx, next) => {
+    const uid = String(ctx.from?.id || '');
+    const txt = String(ctx.message?.text || '').trim();
+    if (!dateWizardState.has(uid)) return next();
+    if (txt.startsWith('/')) {
+      dateWizardState.delete(uid);
+      return next();
+    }
+    if (txt.toLowerCase() === 'huy' || txt.toLowerCase() === 'hủy') {
+      dateWizardState.delete(uid);
+      return ctx.reply('❎ Đã hủy nhập ngày.');
+    }
+    const key = dateWizardState.get(uid);
+    const vnParts = getVnNowParts();
+    const tokens = txt.split(/[\s,>→]+/).filter(Boolean);
+    const fromVal = parseUserDateToken(tokens[0], vnParts.todayYmd);
+    const toVal = tokens.length > 1 ? parseUserDateToken(tokens[1], vnParts.todayYmd) : '';
+    if (fromVal === null || toVal === null) {
+      return ctx.reply('⚠️ Định dạng ngày chưa đúng. Ví dụ hợp lệ: 13/12 hoặc 13/12 15/12 (hoặc gõ huy).');
+    }
+    if (fromVal && toVal && fromVal > toVal) {
+      return ctx.reply(`⚠️ Ngày bắt đầu (${fromVal}) đang lớn hơn ngày kết thúc (${toVal}). Vui lòng nhập lại.`);
+    }
+    dateWizardState.delete(uid);
+    const cfg = loadConfig();
+    const filters = getXuatFilters(cfg);
+    filters[key].from = fromVal;
+    filters[key].to = toVal;
+    cfg.xuatFilters = filters;
+    saveConfig(cfg);
+    const { text, extra } = buildXuatFilterConfigMessage(key, cfg, vnParts);
+    return ctx.reply(text, extra);
   });
 
   bot.action('dash_scan_tomorrow', async (ctx) => {

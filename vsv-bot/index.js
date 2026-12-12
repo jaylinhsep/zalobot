@@ -38,12 +38,7 @@ function loadConfig() {
       nextCheckAt: 0,
       xuatEnabled: true,
       xuatLoaiCont: "20' + 40'VS",
-      xuatFilters: {
-        vendor20: true,
-        vietsun20: true,
-        vendor40: false,
-        vietsun40: true
-      },
+      xuatFilters: getXuatFilters({}),
       xuatNextCheckAt: 0,
       xuatReportChatId: '',
       xuatReportThreadId: 0,
