@@ -1,4 +1,5 @@
 import { Markup } from 'telegraf';
+import { getDriversCount } from './drivers.js';
 
 const PAGE_SIZE = 8;
 const MGR_PAGE_SIZE = 8;
@@ -252,13 +253,14 @@ export function buildExportDashboardMessage(cfg, vnParts) {
     : '<i>Admin</i>';
   const skipTodayNote =
     cfg.xuatSkipDate === vnParts.todayYmd ? ' · 🚫 <i>Đang tắt quét Hôm nay</i>' : '';
+  const driversTotal = getDriversCount();
 
   const text = [
     '📤 <b>BẢNG ĐIỀU KHIỂN HÀNG XUẤT (X)</b>',
     `• Hôm nay: <code>${vnParts.todayYmd}</code> | Mai: <code>${vnParts.tomorrowYmd}</code>`,
     `• Trạng thái: ${xuatStatus}${skipTodayNote}`,
     `• Phạm vi áp dụng: <b>${escapeHtml(formatXuatFilterSummary(cfg))}</b>`,
-    `• Nhóm báo cáo TG: ${xuatTarget} · Cấu hình bật: <b>${xuatOn}/${xuatAll.length}</b>`,
+    `• Nhóm báo cáo TG: ${xuatTarget} · Cấu hình bật: <b>${xuatOn}/${xuatAll.length}</b> · Danh bạ TX: <b>${driversTotal}</b>`,
     '<i>(Gõ /menu để về bảng điều khiển Hàng Nhập)</i>'
   ].join('\n');
 

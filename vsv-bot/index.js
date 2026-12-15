@@ -8,6 +8,7 @@ import {
   matchXuatFilters,
   formatXuatFilterSummary
 } from './dashboard.js';
+import { syncDriversAndHydrate, seedDriversFromSent } from './drivers.js';
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
 if (!BOT_TOKEN) {
@@ -180,7 +181,12 @@ async function fetchXuatRows(targetDates, cfg) {
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = await res.json();
   if (!data.ok) throw new Error(data.error || 'API error');
-  return (data.rows || []).filter(
+  const allRows = data.rows || [];
+  const { hydratedCount } = syncDriversAndHydrate(allRows);
+  if (hydratedCount > 0) {
+    console.log(`[vsv-bot] Hydrated ${hydratedCount} Export rows from drivers.json`);
+  }
+  return allRows.filter(
     (r) =>
       dateSet.has(String(r.ngayTraHang || '').trim()) &&
       String(r.nhapXuat || '').trim().toUpperCase() === 'X' &&
@@ -421,8 +427,10 @@ async function fetchRowsByDate(chuhang, targetYmd) {
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = await res.json();
   if (!data.ok) throw new Error(data.error || 'API error');
+  const allRows = data.rows || [];
+  syncDriversAndHydrate(allRows);
   // Chi lay Hang Nhap (N) dung ngay muc tieu
-  return (data.rows || []).filter(
+  return allRows.filter(
     (r) =>
       String(r.ngayTraHang || '').trim() === targetYmd &&
       String(r.nhapXuat || '').trim().toUpperCase() === 'N'
@@ -1427,5 +1435,6 @@ setInterval(async () => {
   }
 }, 20000);
 
+seedDriversFromSent(loadSent());
 bot.launch();
 console.log('vsv-bot started!');
