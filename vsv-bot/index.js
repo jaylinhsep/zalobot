@@ -739,7 +739,6 @@ async function runXuatForCustomers(targetKey = null, forcedDates = null) {
 
           let newlySent = 0;
           let updatedSent = 0;
-          let recalledSent = 0;
           let alreadySent = 0;
           let missingInfo = 0;
           const missingItems = [];
@@ -756,21 +755,12 @@ async function runXuatForCustomers(targetKey = null, forcedDates = null) {
             }
 
             if (!isXuatRowComplete(row)) {
-              const lbl = String(row.soCont || '').trim() || `PO:${row.idPo || '?'}`;
               if (prev) {
-                const recallRes = await recallZaloMessage(c.zaloId, prev);
-                delete sent[d][rKey];
-                saveSent(sent);
-                recalledSent++;
-                if (recallRes.ok) {
-                  updateNotes.push(`⏪ Thu hồi ${lbl} (thiếu ĐK)`);
-                  await new Promise((res) => setTimeout(res, 500));
-                } else {
-                  updateNotes.push(`⚠️ ${lbl}: chưa thu hồi được trên Zalo, đưa về chờ đủ ĐK`);
-                }
+                alreadySent++;
+                continue;
               }
               missingInfo++;
-              missingItems.push(lbl);
+              missingItems.push(String(row.soCont || '').trim() || `PO:${row.idPo || '?'}`);
               continue;
             }
 
@@ -820,14 +810,13 @@ async function runXuatForCustomers(targetKey = null, forcedDates = null) {
           grandTotal += rows.length;
           grandSent += totalSentNow;
           grandMissing += missingInfo;
-          totalChanges += newlySent + updatedSent + recalledSent;
+          totalChanges += newlySent + updatedSent;
           pendingTotal += missingInfo;
 
-          if (newlySent > 0 || updatedSent > 0 || recalledSent > 0) {
+          if (newlySent > 0 || updatedSent > 0) {
             const parts = [];
             if (newlySent > 0) parts.push(`<b>+${newlySent}</b> mới`);
             if (updatedSent > 0) parts.push(`🔄 <b>${updatedSent}</b> cập nhật`);
-            if (recalledSent > 0) parts.push(`⏪ <b>${recalledSent}</b> thu hồi`);
             let line = `• <b>${safeName}</b> — ${parts.join(' · ')} (<code>${totalSentNow}/${rows.length}</code>)`;
             if (updateNotes.length) {
               line += `\n  └ <i>${escapeHtml(updateNotes.slice(0, 4).join('; '))}</i>`;
@@ -1224,14 +1213,11 @@ bot.command('previewx', async (ctx) => {
         const missingItems = [];
         for (const r of rows) {
           const rKey = `X|${c.zaloId}|${getXuatTripKey(r)}`;
-          const prev = sent[d]?.[rKey];
-          const wasSent = Boolean(prev);
-          if (prev?.skipped || (wasSent && isXuatRowComplete(r))) daGui++;
+          if (sent[d]?.[rKey]) daGui++;
           else if (isXuatRowComplete(r)) sanSang++;
           else {
             thieu++;
-            const lbl = String(r.soCont || '').trim() || `PO:${r.idPo || '?'}`;
-            missingItems.push(wasSent ? `${lbl} (thu hồi)` : lbl);
+            missingItems.push(String(r.soCont || '').trim() || `PO:${r.idPo || '?'}`);
           }
         }
         ds.total += rows.length;
