@@ -892,6 +892,7 @@ bot.start((ctx) =>
       '• /previewx - Xem trước Hàng Xuất (X)\n' +
       '• /runx [homnay|ngaymai|tên] - Quét & gửi Hàng Xuất (X)\n' +
       '• /recallx [30p|2h|homnay|ngaymai] - Thu hồi tin Xuất đã gửi\n' +
+      '• /drivers [tên/sđt/biển số] - Xem / sửa Danh bạ tài xế\n' +
       '• /list - Xem toàn bộ cấu hình Nhập & Xuất\n' +
       '• /settime <HH:MM> - Đổi giờ gửi Hàng Nhập'
   )

@@ -143,6 +143,72 @@ export function seedDriversFromSent(sent, filePath = DRIVERS_FILE) {
 }
 
 export function getDriversCount(filePath = DRIVERS_FILE) {
+  return listDrivers({}, filePath).length;
+}
+
+export function listDrivers({ query = '', missingCccdOnly = false } = {}, filePath = DRIVERS_FILE) {
   const db = loadDriversDb(filePath);
-  return Math.max(Object.keys(db.byNamePhone).length, Object.keys(db.byNamePlate).length);
+  const merged = new Map();
+  const addEntry = (rec) => {
+    if (!rec || !isValidVal(rec.tenTaiXe)) return;
+    const name = normDriverName(rec.tenTaiXe);
+    const phone = normPhone(rec.soDienThoai);
+    const plate = normPlate(rec.bienSoXe);
+    const uid = phone ? `${name}|P:${phone}` : `${name}|X:${plate}`;
+    const prev = merged.get(uid) || {};
+    merged.set(uid, {
+      tenTaiXe: isValidVal(rec.tenTaiXe) ? String(rec.tenTaiXe).trim() : (prev.tenTaiXe || ''),
+      soDienThoai: isValidVal(rec.soDienThoai) ? String(rec.soDienThoai).trim() : (prev.soDienThoai || ''),
+      bienSoXe: isValidVal(rec.bienSoXe) ? String(rec.bienSoXe).trim() : (prev.bienSoXe || ''),
+      cccd: isValidVal(rec.cccd) ? String(rec.cccd).trim() : (prev.cccd || ''),
+      gplx: isValidVal(rec.gplx) ? String(rec.gplx).trim() : (prev.gplx || ''),
+      updatedAt: Math.max(Number(rec.updatedAt || 0), Number(prev.updatedAt || 0))
+    });
+  };
+  for (const rec of Object.values(db.byNamePhone)) addEntry(rec);
+  for (const rec of Object.values(db.byNamePlate)) addEntry(rec);
+
+  let list = [...merged.values()];
+  if (missingCccdOnly) {
+    list = list.filter((d) => !isValidVal(d.cccd));
+  }
+  const kw = String(query || '').trim().toLowerCase();
+  if (kw) {
+    const kwNorm = kw.replace(/[^a-z0-9]/gi, '');
+    list = list.filter((d) => {
+      const hay = `${d.tenTaiXe} ${d.soDienThoai} ${d.bienSoXe} ${d.cccd} ${d.gplx}`.toLowerCase();
+      if (hay.includes(kw)) return true;
+      if (kwNorm && `${normPhone(d.soDienThoai)} ${normPlate(d.bienSoXe).toLowerCase()}`.includes(kwNorm)) {
+        return true;
+      }
+      return false;
+    });
+  }
+  return list.sort((a, b) => a.tenTaiXe.localeCompare(b.tenTaiXe, 'vi'));
+}
+
+export function upsertManualDriver(profile, filePath = DRIVERS_FILE) {
+  const db = loadDriversDb(filePath);
+  const dirty = learnDriversFromRows([profile], db);
+  if (dirty) saveDriversDb(db, filePath);
+  return { saved: true, dirty };
+}
+
+export function removeDriverProfile(rec, filePath = DRIVERS_FILE) {
+  if (!rec || !isValidVal(rec.tenTaiXe)) return false;
+  const db = loadDriversDb(filePath);
+  const name = normDriverName(rec.tenTaiXe);
+  const phone = normPhone(rec.soDienThoai);
+  const plate = normPlate(rec.bienSoXe);
+  let deleted = false;
+  if (phone && db.byNamePhone[`${name}|${phone}`]) {
+    delete db.byNamePhone[`${name}|${phone}`];
+    deleted = true;
+  }
+  if (plate && db.byNamePlate[`${name}|${plate}`]) {
+    delete db.byNamePlate[`${name}|${plate}`];
+    deleted = true;
+  }
+  if (deleted) saveDriversDb(db, filePath);
+  return deleted;
 }

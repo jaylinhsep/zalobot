@@ -1,12 +1,19 @@
 import { Markup } from 'telegraf';
-import { getDriversCount } from './drivers.js';
+import {
+  getDriversCount,
+  listDrivers,
+  upsertManualDriver,
+  removeDriverProfile
+} from './drivers.js';
 
 const PAGE_SIZE = 8;
 const MGR_PAGE_SIZE = 8;
+const DRV_PAGE_SIZE = 10;
 const XUAT_API_URL = 'https://huuhoanet.jaywoodstore.workers.dev/?refresh=1';
 const XUAT_40_START_DATE = '2026-12-12';
 const wizardState = new Map();
 const dateWizardState = new Map();
+const driverWizardState = new Map();
 
 function shortDm(ymd) {
   const p = String(ymd || '').split('-');
@@ -295,6 +302,9 @@ export function buildExportDashboardMessage(cfg, vnParts) {
     ],
     [
       Markup.button.callback('👥 Quản lý / Xóa cấu hình Xuất', 'dash_mgr_X_0')
+    ],
+    [
+      Markup.button.callback(`📒 Danh bạ Tài xế (${driversTotal})`, 'drv_list_all_0')
     ],
     [
       Markup.button.callback('⏪ Thu hồi Xuất / Tắt Hôm nay', 'dash_recall_xuat')
@@ -707,6 +717,7 @@ export function registerDashboardActions(bot, deps) {
   bot.action(/^dx_custom_(vendor20|vietsun20|vendor40|vietsun40)$/, async (ctx) => {
     const uid = String(ctx.from?.id || '');
     const key = ctx.match[1];
+    driverWizardState.delete(uid);
     dateWizardState.set(uid, key);
     await ctx.answerCbQuery();
     await ctx.reply(
@@ -720,38 +731,261 @@ export function registerDashboardActions(bot, deps) {
     );
   });
 
+  function buildDriversListPayload(mode = 'all', page = 0) {
+    const all = listDrivers({});
+    const missingList = all.filter((d) => !d.cccd);
+    const items = mode === 'missing' ? missingList : all;
+    const totalPages = Math.max(1, Math.ceil(items.length / DRV_PAGE_SIZE));
+    const safePage = Math.max(0, Math.min(page, totalPages - 1));
+    const slice = items.slice(safePage * DRV_PAGE_SIZE, (safePage + 1) * DRV_PAGE_SIZE);
+
+    const header =
+      `📒 <b>DANH BẠ TÀI XẾ (${all.length} tài xế)</b>\n` +
+      `• Có CCCD: <b>${all.length - missingList.length}</b> · Thiếu CCCD: <b>${missingList.length}</b>\n` +
+      `• Đang xem: <b>${mode === 'missing' ? 'Thiếu CCCD' : 'Tất cả'}</b> (Trang ${safePage + 1}/${totalPages})`;
+
+    const body = slice.length
+      ? slice
+          .map((d, i) => {
+            const num = safePage * DRV_PAGE_SIZE + i + 1;
+            const cccdTxt = d.cccd ? `<code>${escapeHtml(d.cccd)}</code>` : '⚠️ <b>THIẾU</b>';
+            const gplxTxt = d.gplx ? `<code>${escapeHtml(d.gplx)}</code>` : '<i>-</i>';
+            return (
+              `${num}. <b>${escapeHtml(d.tenTaiXe)}</b> · <code>${escapeHtml(d.soDienThoai || '-')}</code> · <code>${escapeHtml(d.bienSoXe || '-')}</code>\n` +
+              `   CCCD: ${cccdTxt} · GPLX: ${gplxTxt}`
+            );
+          })
+          .join('\n')
+      : '<i>Chưa có dữ liệu tài xế nào khớp.</i>';
+
+    const nav = [];
+    if (safePage > 0) nav.push(Markup.button.callback('◀️ Trước', `drv_list_${mode}_${safePage - 1}`));
+    if (safePage < totalPages - 1) nav.push(Markup.button.callback('Sau ▶️', `drv_list_${mode}_${safePage + 1}`));
+
+    const rows = [
+      [
+        Markup.button.callback('🔍 Tìm / Sửa TX', 'drv_search'),
+        Markup.button.callback('➕ Thêm / Cập nhật TX', 'drv_add')
+      ],
+      [
+        Markup.button.callback(
+          mode === 'missing' ? `📋 Xem tất cả (${all.length})` : `⚠️ Thiếu CCCD (${missingList.length})`,
+          `drv_list_${mode === 'missing' ? 'all' : 'missing'}_0`
+        )
+      ]
+    ];
+    if (nav.length) rows.push(nav);
+    rows.push([
+      Markup.button.callback('🔄 Làm mới', `drv_list_${mode}_${safePage}`),
+      Markup.button.callback('⬅️ Menu Xuất', 'dash_back_menux')
+    ]);
+
+    return {
+      text: `${header}\n\n${body}`,
+      extra: { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
+    };
+  }
+
+  function renderDriverSearchReply(uid, query) {
+    const matches = listDrivers({ query });
+    if (!matches.length) {
+      return {
+        text: `🔍 Không tìm thấy tài xế nào khớp "<b>${escapeHtml(query)}</b>".\n<i>Thử nhập tên, SĐT hoặc biển số xe khác (hoặc gõ huy).</i>`,
+        extra: {
+          parse_mode: 'HTML',
+          ...Markup.inlineKeyboard([[Markup.button.callback('📒 Mở Danh bạ TX', 'drv_list_all_0')]])
+        }
+      };
+    }
+    const shown = matches.slice(0, 8);
+    driverWizardState.set(uid, { mode: 'picked', results: shown });
+    const lines = shown.map((d, i) => {
+      const cccdTxt = d.cccd ? `<code>${escapeHtml(d.cccd)}</code>` : '⚠️ <b>THIẾU</b>';
+      const gplxTxt = d.gplx ? `<code>${escapeHtml(d.gplx)}</code>` : '<i>-</i>';
+      return (
+        `${i + 1}. <b>${escapeHtml(d.tenTaiXe)}</b> · <code>${escapeHtml(d.soDienThoai || '-')}</code> · <code>${escapeHtml(d.bienSoXe || '-')}</code>\n` +
+        `   CCCD: ${cccdTxt} · GPLX: ${gplxTxt}`
+      );
+    });
+    const extraNote = matches.length > 8 ? `\n<i>(Hiển thị 8/${matches.length} kết quả, hãy gõ cụ thể hơn nếu chưa thấy)</i>` : '';
+    const btns = shown.map((d, i) => [
+      Markup.button.callback(`✏️ Sửa #${i + 1} ${d.tenTaiXe}`.slice(0, 38), `drv_edit_${i}`),
+      Markup.button.callback('🗑 Xóa', `drv_del_${i}`)
+    ]);
+    btns.push([
+      Markup.button.callback('🔍 Tìm khác', 'drv_search'),
+      Markup.button.callback('📒 Danh bạ', 'drv_list_all_0')
+    ]);
+    return {
+      text: `🔍 <b>KẾT QUẢ TÌM "${escapeHtml(query)}"</b>\n\n${lines.join('\n')}${extraNote}`,
+      extra: { parse_mode: 'HTML', ...Markup.inlineKeyboard(btns) }
+    };
+  }
+
+  bot.command('drivers', async (ctx) => {
+    const uid = String(ctx.from?.id || '');
+    const query = ctx.message.text.trim().split(/\s+/).slice(1).join(' ').trim();
+    if (query) {
+      const out = renderDriverSearchReply(uid, query);
+      return ctx.reply(out.text, out.extra);
+    }
+    const { text, extra } = buildDriversListPayload('all', 0);
+    return ctx.reply(text, extra);
+  });
+
+  bot.action(/^drv_list_(all|missing)_(\d+)$/, async (ctx) => {
+    const mode = ctx.match[1];
+    const page = Number(ctx.match[2]);
+    await ctx.answerCbQuery();
+    const { text, extra } = buildDriversListPayload(mode, page);
+    await ctx.editMessageText(text, extra).catch(() => undefined);
+  });
+
+  bot.action('drv_search', async (ctx) => {
+    const uid = String(ctx.from?.id || '');
+    dateWizardState.delete(uid);
+    driverWizardState.set(uid, { mode: 'search' });
+    await ctx.answerCbQuery();
+    await ctx.reply(
+      '🔍 <b>TÌM / SỬA TÀI XẾ</b>\nGửi <b>tên</b>, <b>SĐT</b> hoặc <b>biển số xe</b> cần tìm (hoặc gõ <code>huy</code> để hủy):',
+      { parse_mode: 'HTML' }
+    );
+  });
+
+  bot.action('drv_add', async (ctx) => {
+    const uid = String(ctx.from?.id || '');
+    dateWizardState.delete(uid);
+    driverWizardState.set(uid, { mode: 'add' });
+    await ctx.answerCbQuery();
+    await ctx.reply(
+      '➕ <b>THÊM / CẬP NHẬT TÀI XẾ CỐ ĐỊNH</b>\n' +
+        'Gửi 1 dòng theo mẫu (cách nhau bằng dấu <code>|</code>):\n' +
+        '<code>Tên Lái Xe | SĐT | Biển số | CCCD | GPLX</code>\n\n' +
+        'Ví dụ:\n<code>NGUYỄN VĂN A | 0901234567 | 50H12345 | 079090001234 | 790123456789</code>\n' +
+        '<i>(Có thể bỏ trống GPLX nếu chưa có; gõ huy để hủy)</i>',
+      { parse_mode: 'HTML' }
+    );
+  });
+
+  bot.action(/^drv_edit_(\d+)$/, async (ctx) => {
+    const uid = String(ctx.from?.id || '');
+    const idx = Number(ctx.match[1]);
+    const st = driverWizardState.get(uid);
+    const target = st?.results?.[idx];
+    if (!target) return ctx.answerCbQuery('Phiên tìm kiếm đã hết hạn, bấm Tìm lại');
+    driverWizardState.set(uid, { mode: 'edit', target });
+    await ctx.answerCbQuery();
+    await ctx.reply(
+      `✏️ <b>SỬA TÀI XẾ: ${escapeHtml(target.tenTaiXe)}</b>\n` +
+        `• SĐT: <code>${escapeHtml(target.soDienThoai || '-')}</code> · Xe: <code>${escapeHtml(target.bienSoXe || '-')}</code>\n` +
+        `• CCCD cũ: <code>${escapeHtml(target.cccd || '-')}</code> · GPLX cũ: <code>${escapeHtml(target.gplx || '-')}</code>\n\n` +
+        'Gửi theo mẫu: <code>CCCD</code> hoặc <code>CCCD | GPLX</code>\n' +
+        'Hoặc đầy đủ: <code>CCCD | GPLX | SĐT | Biển số</code>\n<i>(Gõ huy để hủy)</i>',
+      { parse_mode: 'HTML' }
+    );
+  });
+
+  bot.action(/^drv_del_(\d+)$/, async (ctx) => {
+    const uid = String(ctx.from?.id || '');
+    const idx = Number(ctx.match[1]);
+    const st = driverWizardState.get(uid);
+    const target = st?.results?.[idx];
+    if (!target) return ctx.answerCbQuery('Phiên tìm kiếm đã hết hạn, bấm Tìm lại');
+    const ok = removeDriverProfile(target);
+    await ctx.answerCbQuery(ok ? `Đã xóa ${target.tenTaiXe}` : 'Không tìm thấy để xóa');
+    const { text, extra } = buildDriversListPayload('all', 0);
+    await ctx.editMessageText(text, extra).catch(() => undefined);
+  });
+
   bot.on('text', async (ctx, next) => {
     const uid = String(ctx.from?.id || '');
     const txt = String(ctx.message?.text || '').trim();
-    if (!dateWizardState.has(uid)) return next();
+    const hasDateWiz = dateWizardState.has(uid);
+    const drvWiz = driverWizardState.get(uid);
+    const hasDrvWiz = drvWiz && (drvWiz.mode === 'search' || drvWiz.mode === 'add' || drvWiz.mode === 'edit');
+    if (!hasDateWiz && !hasDrvWiz) return next();
+
     if (txt.startsWith('/')) {
       dateWizardState.delete(uid);
+      if (hasDrvWiz) driverWizardState.delete(uid);
       return next();
     }
     if (txt.toLowerCase() === 'huy' || txt.toLowerCase() === 'hủy') {
       dateWizardState.delete(uid);
-      return ctx.reply('❎ Đã hủy nhập ngày.');
+      if (hasDrvWiz) driverWizardState.delete(uid);
+      return ctx.reply('❎ Đã hủy thao tác.');
     }
-    const key = dateWizardState.get(uid);
-    const vnParts = getVnNowParts();
-    const tokens = txt.split(/[\s,>→]+/).filter(Boolean);
-    const fromVal = parseUserDateToken(tokens[0], vnParts.todayYmd);
-    const toVal = tokens.length > 1 ? parseUserDateToken(tokens[1], vnParts.todayYmd) : '';
-    if (fromVal === null || toVal === null) {
-      return ctx.reply('⚠️ Định dạng ngày chưa đúng. Ví dụ hợp lệ: 13/12 hoặc 13/12 15/12 (hoặc gõ huy).');
+
+    if (hasDateWiz) {
+      const key = dateWizardState.get(uid);
+      const vnParts = getVnNowParts();
+      const tokens = txt.split(/[\s,>→]+/).filter(Boolean);
+      const fromVal = parseUserDateToken(tokens[0], vnParts.todayYmd);
+      const toVal = tokens.length > 1 ? parseUserDateToken(tokens[1], vnParts.todayYmd) : '';
+      if (fromVal === null || toVal === null) {
+        return ctx.reply('⚠️ Định dạng ngày chưa đúng. Ví dụ hợp lệ: 13/12 hoặc 13/12 15/12 (hoặc gõ huy).');
+      }
+      if (fromVal && toVal && fromVal > toVal) {
+        return ctx.reply(`⚠️ Ngày bắt đầu (${fromVal}) đang lớn hơn ngày kết thúc (${toVal}). Vui lòng nhập lại.`);
+      }
+      dateWizardState.delete(uid);
+      const cfg = loadConfig();
+      const filters = getXuatFilters(cfg);
+      filters[key].from = fromVal;
+      filters[key].to = toVal;
+      cfg.xuatFilters = filters;
+      saveConfig(cfg);
+      const { text, extra } = buildXuatFilterConfigMessage(key, cfg, vnParts);
+      return ctx.reply(text, extra);
     }
-    if (fromVal && toVal && fromVal > toVal) {
-      return ctx.reply(`⚠️ Ngày bắt đầu (${fromVal}) đang lớn hơn ngày kết thúc (${toVal}). Vui lòng nhập lại.`);
+
+    if (drvWiz.mode === 'search') {
+      const out = renderDriverSearchReply(uid, txt);
+      return ctx.reply(out.text, out.extra);
     }
-    dateWizardState.delete(uid);
-    const cfg = loadConfig();
-    const filters = getXuatFilters(cfg);
-    filters[key].from = fromVal;
-    filters[key].to = toVal;
-    cfg.xuatFilters = filters;
-    saveConfig(cfg);
-    const { text, extra } = buildXuatFilterConfigMessage(key, cfg, vnParts);
-    return ctx.reply(text, extra);
+
+    if (drvWiz.mode === 'add') {
+      const parts = txt.split('|').map((s) => s.trim());
+      if (parts.length < 4 || !parts[0] || (!parts[1] && !parts[2]) || !parts[3]) {
+        return ctx.reply('⚠️ Thiếu thông tin. Cần ít nhất: Tên Lái Xe | SĐT | Biển số | CCCD (hoặc gõ huy).');
+      }
+      driverWizardState.delete(uid);
+      upsertManualDriver({
+        tenTaiXe: parts[0],
+        soDienThoai: parts[1] || '',
+        bienSoXe: parts[2] || '',
+        cccd: parts[3],
+        gplx: parts[4] || ''
+      });
+      return ctx.reply(
+        `✅ Đã lưu tài xế <b>${escapeHtml(parts[0])}</b> (CCCD: <code>${escapeHtml(parts[3])}</code>) vào danh bạ!`,
+        {
+          parse_mode: 'HTML',
+          ...Markup.inlineKeyboard([[Markup.button.callback('📒 Mở Danh bạ TX', 'drv_list_all_0')]])
+        }
+      );
+    }
+
+    if (drvWiz.mode === 'edit') {
+      const parts = txt.split('|').map((s) => s.trim());
+      const t = drvWiz.target;
+      driverWizardState.delete(uid);
+      const updated = {
+        tenTaiXe: t.tenTaiXe,
+        soDienThoai: parts[2] || t.soDienThoai || '',
+        bienSoXe: parts[3] || t.bienSoXe || '',
+        cccd: parts[0] || t.cccd || '',
+        gplx: parts[1] !== undefined && parts[1] !== '' ? parts[1] : (t.gplx || '')
+      };
+      upsertManualDriver(updated);
+      return ctx.reply(
+        `✅ Đã cập nhật <b>${escapeHtml(updated.tenTaiXe)}</b>:\n• SĐT: <code>${escapeHtml(updated.soDienThoai || '-')}</code> · Xe: <code>${escapeHtml(updated.bienSoXe || '-')}</code>\n• CCCD: <code>${escapeHtml(updated.cccd || '-')}</code> · GPLX: <code>${escapeHtml(updated.gplx || '-')}</code>`,
+        {
+          parse_mode: 'HTML',
+          ...Markup.inlineKeyboard([[Markup.button.callback('📒 Mở Danh bạ TX', 'drv_list_all_0')]])
+        }
+      );
+    }
   });
 
   bot.action('dash_scan_tomorrow', async (ctx) => {
